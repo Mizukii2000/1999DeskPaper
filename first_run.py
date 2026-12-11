@@ -3,7 +3,7 @@
 Kept separate from the in-app library so it can run before the main window
 exists. Uses the same UTTU catalog and the same installer as the library.
 """
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QUrl
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QUrl, QTimer
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QLabel, QLineEdit, QProgressBar, QPushButton,
@@ -217,6 +217,9 @@ class FirstCharacter(QDialog):
         # Frameless like the in-app panels, and no close button: a character
         # has to be chosen before the desk can start.
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+        # Stay above whatever the user had open, otherwise the picker opens
+        # behind the browser and looks like it never appeared.
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
         self.setFixedSize(560, 540)
 
         outer = QVBoxLayout(self)
@@ -383,5 +386,14 @@ class FirstCharacter(QDialog):
 def ask_first_character(assets):
     """Show the picker. Returns (slug, record) or (None, None) when skipped."""
     dialog = FirstCharacter(assets)
+
+    # exec() shows the window itself, so raise it on the next tick, once it
+    # actually exists on screen. Without this it can open behind the browser
+    # and look as though nothing happened.
+    def raise_to_front():
+        dialog.raise_()
+        dialog.activateWindow()
+
+    QTimer.singleShot(0, raise_to_front)
     dialog.exec()
     return dialog.selected, dialog.record
