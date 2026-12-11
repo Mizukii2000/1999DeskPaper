@@ -27,7 +27,25 @@ from PySide6.QtWidgets import (
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "assets"
 CHARACTERS = ASSETS / "characters"
-DEFAULT = ASSETS / "backgrounds" / "1_0" / "0xiangzinei.webp"
+
+# The bundled wallpaper starts in the project root and may later be moved into
+# assets/backgrounds. Look in every plausible spot so either layout works.
+BACKGROUND_NAMES = ("0xiangzinei.webp", "default-background.webp")
+BACKGROUND_SPOTS = (
+    ROOT,
+    ASSETS,
+    ASSETS / "backgrounds",
+    ASSETS / "backgrounds" / "1_0",
+)
+
+
+def find_default_background():
+    for folder in BACKGROUND_SPOTS:
+        for name in BACKGROUND_NAMES:
+            candidate = folder / name
+            if candidate.is_file():
+                return candidate
+    return ROOT / BACKGROUND_NAMES[0]
 APP_ICON = ASSETS / "1999desk.ico"
 STARTUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_NAME = "1999DeskPaper"
@@ -465,7 +483,7 @@ class DesktopClicks:
 
 
 class Desk(QWidget):
-    default_wallpaper = DEFAULT
+    default_wallpaper = find_default_background()
     character_assets = CHARACTERS
     builtin_models = MODELS
     # Portrait shown on marsha's card: use the bundled variant thumbnail when
@@ -493,6 +511,12 @@ class Desk(QWidget):
                 self.state = {}
         except (ValueError, OSError):
             self.state = {}
+
+        # Pin the bundled background as the starting wallpaper so a first run
+        # does not come up with an empty stage.
+        fallback_background = find_default_background()
+        if not self.state.get("wallpaper") and fallback_background.is_file():
+            self.state["wallpaper"] = str(fallback_background)
 
         app_icon = QIcon(str(APP_ICON))
         if app_icon.isNull() or not APP_ICON.is_file():
@@ -649,9 +673,10 @@ class Desk(QWidget):
     def update_stage(self, ready=True):
         if not ready:
             return
-        background = Path(self.state.get("wallpaper") or DEFAULT)
+        fallback_background = find_default_background()
+        background = Path(self.state.get("wallpaper") or fallback_background)
         if not background.is_file():
-            background = DEFAULT
+            background = fallback_background
         bottom_inset = max(
             0, self.desktop_screen.geometry().bottom()
             - self.desktop_screen.availableGeometry().bottom()
