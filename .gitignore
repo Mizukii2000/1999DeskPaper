@@ -2,8 +2,25 @@
 /__pycache__/
 **/__pycache__/
 *.py[cod]
+
+# Assets are fetched at runtime. Only ship what the program cannot download:
+# the icon, the licence, the bundled wallpaper and the voice mood table.
 /assets/*
 !/assets/license.txt
 !/assets/1999desk.ico
+!/assets/backgrounds
+!/assets/characters
+
+/assets/backgrounds/*
+!assets/backgrounds/1_0/
+assets/backgrounds/1_0/*
+!assets/backgrounds/1_0/0xiangzinei.webp
+
+/assets/characters/*
+!/assets/characters/voices
+
+/assets/characters/voices/*
+!assets/characters/voices/moods.json
+
 *.tmp
 .env
