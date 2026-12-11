@@ -303,14 +303,12 @@ class ResourceLibrary(PanelDialog):
         elif group:
             items = self.catalog[group]
         elif self.people:
-            marsha_thumb = ""
-            record = self.desk.state.get("characters", {}).get("marsha")
-            if record and record.get("thumb"):
-                marsha_thumb = record["thumb"]
-            items = [("玛尔莎", "marsha", marsha_thumb)]
+            items = []
             for slug, record in self.desk.state.get("characters", {}).items():
-                if slug != "marsha":
-                    items.append((record["title"], slug, record.get("thumb", "")))
+                title = record.get("title") or slug
+                if title.casefold() == slug.casefold():
+                    title = {"sentinel": "玛丽安娜", "marsha": "玛尔莎"}.get(slug, title)
+                items.append((title, slug, record.get("thumb") or ""))
         else:
             paths = [self.desk.default_wallpaper, *map(Path, self.desk.state.get("library", []))]
             paths += sorted((self.desk.backgrounds).rglob("*.webp"))
@@ -340,10 +338,16 @@ class ResourceLibrary(PanelDialog):
             self.grid.addWidget(card, index // cols, index % cols)
             if isinstance(key, Path):
                 card.setIcon(QIcon(str(key)))
+            elif self.people and not group:
+                record = self.desk.state["characters"][key]
+                stem = record.get("default")
+                portrait = self.desk.character_assets / "l2d" / "l2d-thumbs" / f"{stem}.webp"
+                if portrait.is_file():
+                    card.setIcon(QIcon(str(portrait)))
+                elif thumb or stem:
+                    self.thumbnail(card, thumb or f"{uttu.ART}/headicon_small/{stem}.webp")
             elif thumb:
                 self.thumbnail(card, thumb)
-            elif key == "marsha":
-                card.setIcon(QIcon(str(self.desk.builtin_portrait)))
         self.previous.setEnabled(self.page > 0)
         self.next.setEnabled(self.page + 1 < pages)
         self.count.setText(f"{len(items)} 项 · {self.page + 1} / {pages}")
@@ -403,9 +407,9 @@ class ResourceLibrary(PanelDialog):
         verify.setEnabled(not self.busy)
         # Hide the delete item when this is the last remaining character in the list.
         characters = self.desk.state.get("characters", {})
-        count = 1 + sum(1 for slug_key in characters if slug_key != "marsha")
+        count = len(characters)
         remove = None
-        if count > 1:
+        if count > 1 and slug != "marsha":
             menu.addSeparator()
             remove = menu.addAction("删除角色")
             remove.setEnabled(not self.busy)
@@ -451,7 +455,7 @@ class ResourceLibrary(PanelDialog):
         del records[slug]
         desk.warmed_stems.difference_update(stems - shared)
         if desk.state.get("character") == slug:
-            desk.use_character("marsha")
+            desk.use_character(next(iter(records), None))
         else:
             desk.save_scene()
         self.render()
@@ -483,8 +487,6 @@ class ResourceLibrary(PanelDialog):
             present = False
             if record:
                 present = character_assets.library_complete(record, self.desk.character_assets)
-            elif key == "marsha":
-                present = character_assets.variant_present("312701", self.desk.character_assets)
             if present and not retry:
                 self.desk.use_character(key)
                 self.accept()

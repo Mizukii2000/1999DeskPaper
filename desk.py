@@ -232,6 +232,33 @@ ICON_PATHS = {
 }
 
 
+def pin_below_other_apps(window):
+    """Keep a tool window out of the taskbar while dropping it off the topmost
+    band. Qt.Tool gives us the no-taskbar behaviour but also makes Windows treat
+    a parentless tool window as always-on-top, which let the toolbar hover over
+    other applications and swallow their clicks."""
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_APPWINDOW = 0x00040000
+        HWND_NOTOPMOST = -2
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+
+        hwnd = int(window.winId())
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        style = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+        user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+    except Exception:
+        pass
+
+
 def menu_icon(name):
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" '
            f'viewBox="0 0 24 24" fill="none" stroke="#efd6b8" stroke-width="1.5" '
@@ -530,6 +557,10 @@ class Desk(QWidget):
         self.stage.settings().setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
         self.stage.loadFinished.connect(self.update_stage)
         self.stage.setUrl(QUrl.fromLocalFile(str(ROOT / "stage.html")))
+        # Top-level Tool window, as before. Parenting it to the stage turned it
+        # into a 54x54 child widget hidden under the web view, so it must stay
+        # parentless. pin_below_other_apps() drops it off the topmost band once
+        # it is shown, which is what made it hover over other applications.
         self.menu = QWidget(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.menu.setObjectName("desktopSettings")
         self.menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -650,6 +681,8 @@ class Desk(QWidget):
         self.menu.adjustSize()
         area = QApplication.primaryScreen().availableGeometry()
         self.menu.move(area.right() - self.menu.width() - 18, area.top() + 18)
+        # Re-assert after moving: a move can put the window back on top.
+        pin_below_other_apps(self.menu)
 
     def toggle_menu(self):
         expanding = self.actions[0].isHidden()

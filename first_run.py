@@ -379,6 +379,11 @@ class FirstCharacter(QDialog):
             self.search.setEnabled(True)
             self.status.setText("下载失败：" + (error or "未知原因") + "，可重试。")
             return
+        name, _, icon = next(
+            ((name, slug, icon) for name, slug, icon in self.entries if slug == self.selected),
+            (self.selected, self.selected, ""),
+        )
+        record.update(title=name, thumb=icon)
         self.record = record
         self.accept()
 
