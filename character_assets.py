@@ -177,21 +177,28 @@ def runtime_present(assets):
                for name, _, _ in RUNTIME_FILES)
 
 
-def download_runtime(assets, report=lambda _message: None):
+def download_runtime(assets, report=lambda _message: None, progress=None):
     """Fetch the missing browser runtimes into assets/l2d.
 
-    Returns the list of file names written. Existing files are left untouched,
-    so this is safe to call on every launch.
+    `report` receives a status line before each file starts; `progress` receives
+    (done, total) as files complete, so a caller can drive a bar. Returns the
+    list of file names written. Existing files are left untouched, so this is
+    safe to call on every launch.
     """
     l2d = assets / "l2d"
+    pending = [(name, url) for name, url, _expected in RUNTIME_FILES
+               if not ((l2d / name).is_file() and (l2d / name).stat().st_size > 0)]
+    total = len(pending)
     written = []
-    for name, url, _expected in RUNTIME_FILES:
+    if progress is not None:
+        progress(0, total)
+    for index, (name, url) in enumerate(pending, start=1):
         target = l2d / name
-        if target.is_file() and target.stat().st_size > 0:
-            continue
-        report(f"正在下载运行库 {name.rsplit('/', 1)[-1]}…")
+        report(f"正在下载运行库 {name.rsplit('/', 1)[-1]}…（{index}/{total}）")
         uttu.download(url, target)
         if not target.is_file() or target.stat().st_size < 1024:
             raise OSError(f"运行库下载不完整：{name}")
         written.append(name)
+        if progress is not None:
+            progress(index, total)
     return written

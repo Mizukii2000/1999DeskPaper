@@ -8,6 +8,7 @@ import os
 import sys
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QLabel, QMessageBox, QProgressBar,
     QPushButton, QVBoxLayout, QHBoxLayout,
@@ -39,7 +40,7 @@ class Worker(QThread):
     done = Signal(bool, str)
 
     def __init__(self, project, script_path, launch_path, run_key, run_name, data_path,
-                 delete_data):
+                 delete_data, delete_program):
         super().__init__()
         self.project = project
         self.script_path = script_path
@@ -48,23 +49,55 @@ class Worker(QThread):
         self.run_name = run_name
         self.data_path = data_path
         self.delete_data = delete_data
+        self.delete_program = delete_program
 
     def run(self):
         try:
             self.progress.emit(10, "正在关闭运行中的 1999Desk…")
             self.stop_copies()
 
-            self.progress.emit(45, "正在清除开机启动项…")
+            self.progress.emit(35, "正在清除开机启动项…")
             self.clear_startup()
 
             if self.delete_data:
-                self.progress.emit(60, "正在删除用户设置和缓存…")
+                self.progress.emit(50, "正在删除用户设置和缓存…")
                 self.remove_data()
+
+            if self.delete_program:
+                self.progress.emit(75, "正在删除程序文件…")
+                self.remove_program()
 
             self.progress.emit(100, "完成")
             self.done.emit(True, "")
         except Exception as error:  # noqa: BLE001 - report any failure to the UI
             self.done.emit(False, str(error))
+
+    def remove_program(self):
+        """Queue deletion of the install folder from outside the folder.
+
+        The running interpreter lives inside the folder we want to remove, so we
+        hand the job to a detached helper that waits for us to exit first.
+        """
+        import subprocess
+        program = Path(self.project)
+        if not program.is_dir():
+            return
+        # Refuse to delete anything that does not look like our install.
+        if not (program / "desk.py").is_file():
+            raise OSError("安装目录结构异常，已跳过删除程序文件。")
+        if program.is_symlink() or program.parent == program:
+            raise OSError("安装目录是链接或根目录，已跳过删除。")
+
+        script = (
+            "$target = '" + str(program).replace("'", "''") + "'; "
+            "Start-Sleep -Seconds 3; "
+            "Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue"
+        )
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", script],
+            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
+            close_fds=True,
+        )
 
     def stop_copies(self):
         import subprocess
@@ -132,7 +165,7 @@ def _terminate(pid):
 class Confirm(QDialog):
     def __init__(self, project, has_data):
         super().__init__()
-        self.setWindowTitle("1999Desk uninstall")
+        self.setWindowTitle("1999DeskPaper uninstall")
         self.setStyleSheet(STYLE)
         self.setFixedWidth(460)
         layout = QVBoxLayout(self)
@@ -151,6 +184,10 @@ class Confirm(QDialog):
         path.setObjectName("path")
         path.setWordWrap(True)
         layout.addWidget(path)
+
+        self.program_box = QCheckBox("删除程序文件（整个安装目录）")
+        self.program_box.setChecked(True)
+        layout.addWidget(self.program_box)
 
         self.data_box = None
         if has_data:
@@ -173,11 +210,14 @@ class Confirm(QDialog):
     def delete_data(self):
         return bool(self.data_box and self.data_box.isChecked())
 
+    def delete_program(self):
+        return self.program_box.isChecked()
+
 
 class Progress(QDialog):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("1999Desk uninstall")
+        self.setWindowTitle("1999DeskPaper uninstall")
         self.setStyleSheet(STYLE)
         self.setFixedWidth(430)
         layout = QVBoxLayout(self)
@@ -208,6 +248,19 @@ class Progress(QDialog):
         self.label.setText(text)
 
 
+def _set_taskbar_identity(app_id="1999Desk.Paper"):
+    """Show our own taskbar icon instead of the Python interpreter's."""
+    import ctypes
+    from ctypes import wintypes
+    try:
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = (wintypes.LPCWSTR,)
+        shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+        shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except (AttributeError, OSError):
+        pass
+
+
 def main():
     project = Path(__file__).resolve().parent
     script_path = str(project / "desk.py")
@@ -221,8 +274,12 @@ def main():
                              "找不到 1999Desk 的安装位置，无法继续。")
         return 1
 
+    _set_taskbar_identity()
     app = QApplication(sys.argv)
     app.setApplicationName("1999Desk uninstall")
+    icon_path = project / "assets" / "1999desk.ico"
+    if icon_path.is_file():
+        app.setWindowIcon(QIcon(str(icon_path)))
 
     confirm = Confirm(project, data_path.is_dir())
     if confirm.exec() != QDialog.DialogCode.Accepted:
@@ -231,7 +288,7 @@ def main():
     run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
     progress = Progress()
     worker = Worker(project, script_path, launch_path, run_key, run_name,
-                    str(data_path), confirm.delete_data())
+                    str(data_path), confirm.delete_data(), confirm.delete_program())
     worker.progress.connect(progress.set_step)
 
     state = {"ok": None, "error": ""}
@@ -254,9 +311,12 @@ def main():
     worker.wait(3000)
 
     if state["ok"]:
-        QMessageBox.information(
-            None, "1999Desk uninstall",
-            "已从开机启动项中移除。\n\n如需完全移除，请删除此目录：\n" + str(project))
+        if confirm.delete_program():
+            note = "程序文件已安排删除，关闭此窗口后几秒内会自动清理干净。"
+        else:
+            note = "程序文件已保留。如需完全移除，请手动删除：\n" + str(project)
+        QMessageBox.information(None, "1999Desk uninstall",
+                                "已从开机启动项中移除。\n\n" + note)
         return 0
     return 1
 

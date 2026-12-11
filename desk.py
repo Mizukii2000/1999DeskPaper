@@ -15,12 +15,13 @@ from audio_settings import AudioFollow, AudioSettings, mouth_options, expression
 import uttu
 import voice
 import character_assets
+import first_run
 from PySide6.QtWebEngineCore import QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QMenu,
-    QMessageBox, QPushButton, QScrollArea, QSpinBox, QStyle, QSystemTrayIcon,
-    QVBoxLayout, QWidget,
+    QMessageBox, QProgressBar, QPushButton, QScrollArea, QSpinBox, QStyle,
+    QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -30,6 +31,17 @@ DEFAULT = ASSETS / "backgrounds" / "1_0" / "0xiangzinei.webp"
 APP_ICON = ASSETS / "1999desk.ico"
 STARTUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_NAME = "1999DeskPaper"
+
+
+def first_run_mark():
+    """Where the "first launch finished" flag lives.
+
+    Resolved lazily: the app name is set after this module is imported, so the
+    standard location is only meaningful once QApplication is configured.
+    """
+    store = Path(QStandardPaths.writableLocation(
+        QStandardPaths.StandardLocation.AppLocalDataLocation))
+    return store / "first-run.done"
 MODELS = {
     "默认": ("marsha", "312701"),
     "我曾如此宣誓——": ("marsha_insight2", "312702"),
@@ -487,7 +499,7 @@ class Desk(QWidget):
             app_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
         QApplication.instance().setWindowIcon(app_icon)
         self.setWindowIcon(app_icon)
-        self.setWindowTitle("1999Desk")
+        self.setWindowTitle("1999DeskPaper")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
         self.stage = QWebEngineView(self)
         self.stage.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
@@ -567,7 +579,7 @@ class Desk(QWidget):
         self.setGeometry(self.screen_area)
         self.attached = not preview and attach_to_desktop(self, self.screen_area)
         if not self.attached:
-            self.setWindowTitle("1999Desk · 预览")
+            self.setWindowTitle("1999DeskPaper · 预览")
             self.setWindowFlags(Qt.WindowType.Window)
             self.resize(1100, 650)
         self.show()
@@ -970,41 +982,106 @@ class Desk(QWidget):
         self.position_menu()
 
 
-def ensure_runtime_ready():
+def ensure_runtime_ready(attempts=4):
     """Fetch the browser runtimes on first launch without blocking silently.
 
-    Shows a small status window while downloading so a fresh checkout does not
-    look frozen. Returns True on success, False when the download failed.
+    Shows a small window with a progress bar. A failed download is retried a
+    few times on its own before giving up. Returns True when every runtime is
+    in place.
     """
     if character_assets.runtime_present(CHARACTERS):
         return True
 
-    splash = QWidget(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
-                     | Qt.WindowType.WindowStaysOnTopHint)
-    splash.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-    splash.setFixedSize(320, 92)
-    card = QLabel("正在准备角色运行库…", splash)
-    card.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    card.setStyleSheet(
-        "background:#1c1b1a; color:#e9ded0; border:1px solid #615147;"
-        "border-radius:8px; font:14px 'Microsoft YaHei';"
-    )
-    card.setGeometry(0, 0, 320, 92)
-    area = QApplication.primaryScreen().availableGeometry()
-    splash.move(area.center().x() - 160, area.center().y() - 46)
-    splash.show()
+    from time import sleep
 
-    def report(message):
-        card.setText(message)
+    window = QWidget(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                     | Qt.WindowType.WindowStaysOnTopHint)
+    window.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    window.setFixedSize(380, 150)
+    panel = QWidget(window)
+    panel.setObjectName("runtimeCard")
+    panel.setGeometry(0, 0, 380, 150)
+    panel.setStyleSheet(
+        "#runtimeCard { background:#1d1d1c; border:1px solid #59483d; border-radius:4px; }"
+        "QLabel { color:#f4ead9; font-family:'Noto Serif SC'; font-size:13px;"
+        "  background:transparent; }"
+        "QLabel#rtTitle { color:#edc4a0; font-family:'Noto Serif SC'; font-size:15px;"
+        "  background:#242220; border-bottom:1px solid #b65c36; padding:0 12px; }"
+        "QLabel#rtHint { color:#b6a692; font-family:'Noto Serif SC'; font-size:11px; }"
+        "QProgressBar {"
+        "  border:1px solid #675143; border-radius:3px; background:#282522;"
+        "  height:8px; text-align:center; color:transparent;"
+        "}"
+        "QProgressBar::chunk { background:#b65c36; border-radius:2px; }"
+    )
+    layout = QVBoxLayout(panel)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+
+    title = QLabel("正在准备角色运行库")
+    title.setObjectName("rtTitle")
+    title.setFixedHeight(40)
+    title.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+    layout.addWidget(title)
+
+    body = QVBoxLayout()
+    body.setContentsMargins(16, 12, 16, 14)
+    body.setSpacing(8)
+    layout.addLayout(body)
+
+    status = QLabel("即将开始下载…")
+    status.setWordWrap(True)
+    body.addWidget(status)
+
+    bar = QProgressBar()
+    bar.setRange(0, 100)
+    bar.setValue(0)
+    body.addWidget(bar)
+
+    hint = QLabel("首次启动需要下载约 1.4 MB，仅此一次")
+    hint.setObjectName("rtHint")
+    body.addWidget(hint)
+
+    area = QApplication.primaryScreen().availableGeometry()
+    window.move(area.center().x() - 190, area.center().y() - 75)
+    window.show()
+
+    def pump():
         QApplication.processEvents()
 
-    ok = True
-    try:
-        character_assets.download_runtime(CHARACTERS, report)
-    except (OSError, ValueError):
-        ok = False
-    splash.close()
-    return ok
+    for attempt in range(1, attempts + 1):
+        def report(message, current=attempt):
+            prefix = "" if current == 1 else f"第 {current} 次尝试 · "
+            status.setText(prefix + message)
+            pump()
+
+        def progress(done, total):
+            bar.setValue(int(done * 100 / total) if total else 100)
+            pump()
+
+        try:
+            bar.setValue(0)
+            character_assets.download_runtime(CHARACTERS, report, progress)
+            status.setText("运行库已就绪")
+            bar.setValue(100)
+            pump()
+            QApplication.processEvents()
+            window.close()
+            return True
+        except (OSError, ValueError):
+            if attempt >= attempts:
+                break
+            bar.setValue(0)
+            hint.setText(f"第 {attempt} 次下载失败，{2 * attempt} 秒后自动重试…")
+            pump()
+            # Sleep in slices so the window keeps repainting while we wait.
+            for _ in range(2 * attempt * 10):
+                QApplication.processEvents()
+                sleep(0.1)
+            hint.setText("首次启动需要下载约 1.4 MB，仅此一次")
+
+    window.close()
+    return False
 
 
 if __name__ == "__main__":
@@ -1025,7 +1102,24 @@ if __name__ == "__main__":
             "请检查网络后重新启动，或按 README 的「可选角色运行库」手动放置。",
         )
 
+    # First run: let the user pick a character instead of assuming one.
+    mark = first_run_mark()
+    picked, picked_record = None, None
+    if not mark.is_file():
+        picked, picked_record = first_run.ask_first_character(CHARACTERS)
+
     desk = Desk("--preview" in sys.argv)
+
+    if picked:
+        if picked_record:
+            desk.state.setdefault("characters", {})[picked] = picked_record
+        desk.use_character(picked)
+        desk.save_scene()
+    try:
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.write_text("1", encoding="utf-8")
+    except OSError:
+        pass
 
     def activated():
         while server.hasPendingConnections():
