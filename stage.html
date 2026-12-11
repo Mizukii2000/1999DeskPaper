@@ -1,0 +1,801 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>1999Desk</title>
+<style>
+html,body { margin:0; width:100%; height:100%; overflow:hidden; background:#201b16; }
+#wallpaper,#character { position:absolute; inset:0; width:100%; height:100%; }
+#wallpaper { object-fit:cover; }
+#character { pointer-events:none; }
+.spine-layer { position:absolute; inset:0; }
+#notice { position:absolute; bottom:24px; left:50%; transform:translateX(-50%);
+          font:14px sans-serif; background:#221f1b; color:#f0e2cb; padding:9px 14px; }
+#speech-bubble {
+    position:absolute; z-index:1; max-width:min(390px,47vw);
+    padding:10px 14px; border-radius:7px;
+    background:#101010; color:#fff; font:500 16px/1.6 "Noto Serif SC",SimSun,serif;
+    overflow-wrap:break-word; line-break:strict; pointer-events:none;
+}
+#speech-bubble .unrevealed { visibility:hidden; }
+#speech-bubble::before {
+    content:""; position:absolute; left:-7px; top:15px;
+    border-right:8px solid #101010; border-top:6px solid transparent;
+    border-bottom:6px solid transparent;
+}
+#speech-bubble[data-placement="lower"]::before,
+#speech-bubble[data-placement="above"]::before {
+    left:var(--speech-tail-x,50%); top:-7px; transform:translateX(-50%);
+    border:7px solid transparent; border-top:0; border-bottom-color:#101010;
+}
+#speech-bubble[data-placement="above"]::before {
+    top:auto; bottom:-7px; border-top:7px solid #101010; border-bottom:0;
+}
+</style>
+<img id="wallpaper" alt="">
+<div id="character" aria-hidden="true"></div>
+<div id="notice" role="status" hidden></div>
+<div id="speech-bubble" role="status" hidden></div>
+<script src="assets/characters/l2d/cubism/core.js"></script>
+<script src="assets/characters/l2d/cubism/pixi.js"></script>
+<script src="assets/characters/l2d/cubism/display.js"></script>
+<script src="portrait.js"></script>
+<script src="assets/characters/l2d/spine-player.js"></script>
+<script>
+const wallpaper = document.querySelector('#wallpaper');
+const character = document.querySelector('#character');
+const notice = document.querySelector('#notice');
+const bubble = document.querySelector('#speech-bubble');
+let renderer;
+let current;
+let spineScene;
+let anchors;
+let desired;
+let activeModelUrl;
+let actionToken = 0;
+let pendingAction;
+let noticeTimeout;
+let audioContext;
+let speech;
+let voiceFace;
+let bottomInset = 0;
+let framing = { x: 0, y: 0, scale: 1 };
+const eyeLine = 0.324;
+let requestId = 0;
+
+function frameModel() {
+    if (spineScene) frameSpine(spineScene);
+    if (!current) {
+        positionBubble();
+        return;
+    }
+    renderer.renderer.resize(character.clientWidth, character.clientHeight);
+    const { width, height } = renderer.screen;
+    const bounds = current.getLocalBounds();
+    const scale = (anchors ? height * 0.042 / anchors.faceUnit
+                           : height * 1.62 / bounds.height) * framing.scale;
+    const x = anchors ? anchors.x : bounds.x + bounds.width / 2;
+    const y = anchors ? anchors.eyesY : bounds.y;
+    const targetY = anchors ? eyeLine : 0.83;
+    current.scale.set(scale);
+    current.position.set(width * (0.5 + framing.x) - x * scale,
+                         height * (targetY + framing.y) - y * scale - bottomInset);
+    positionBubble();
+}
+window.addEventListener('resize', frameModel);
+
+const desktopVoice = { active: false, target: 0, level: 0 };
+
+window.updateDesktopAudio = function (active, peak, mouth = null, face = null) {
+    if (mouth !== null) {
+        if (desktopVoice.mouth?.key !== mouth.key) desktopVoice.started = performance.now();
+        desktopVoice.mouth = mouth;
+    }
+    if (face !== null) desktopVoice.face = face;
+    desktopVoice.active = active;
+    desktopVoice.target = active ? Math.min(1, Math.max(0, (peak - 0.008) * 4.2)) : 0;
+    if (!active) desktopVoice.level = 0;
+};
+
+function applyReadingFace(core, ids, lips, parameters) {
+    for (const { Id, Value, Blend } of parameters || []) {
+        const index = ids.indexOf(Id);
+        if (index < 0 || lips.includes(index) || /mouth/i.test(Id) || !Number.isFinite(Value)) continue;
+        if (Blend === 'Multiply') core.multiplyParameterValueByIndex(index, Value);
+        else if (Blend === 'Overwrite') core.setParameterValueByIndex(index, Value);
+        else core.addParameterValueByIndex(index, Value);
+    }
+}
+
+function talkCurveValue(segments, time) {
+    let x = segments[0], y = segments[1];
+    for (let i = 2; i < segments.length;) {
+        const type = segments[i++];
+        const count = type === 1 ? 6 : 2;
+        const endX = segments[i + count - 2], endY = segments[i + count - 1];
+        if (time <= endX) {
+            if (type === 2) return y;
+            if (type === 3) return endY;
+            if (type === 0) return y + (endY - y) * Math.max(0, (time - x) / (endX - x || 1));
+            const bezier = (a, b, c, d, t) => (1-t)**3*a + 3*(1-t)**2*t*b + 3*(1-t)*t*t*c + t**3*d;
+            let low = 0, high = 1;
+            for (let step = 0; step < 16; step++) {
+                const mid = (low + high) / 2;
+                if (bezier(x, segments[i], segments[i+2], endX, mid) < time) low = mid;
+                else high = mid;
+            }
+            return bezier(y, segments[i+1], segments[i+3], endY, (low + high) / 2);
+        }
+        x = endX; y = endY; i += count;
+    }
+    return y;
+}
+
+function desktopVoiceLevel() {
+    const { target, level } = desktopVoice;
+    desktopVoice.level += (target - level) * (target > level ? 0.57 : 0.30);
+    return desktopVoice.level;
+}
+
+// UTTU hides these Cubism rig markers after each update. Their white
+// placeholder textures otherwise appear above the finished character art.
+function hideRigMarkers(model) {
+    const internal = model.internalModel;
+    const core = internal.coreModel;
+    const indices = Array.from(core.getDrawableIds()).flatMap((id, index) => /bone/i.test(id) ? [index] : []);
+    const update = internal.update.bind(internal);
+    const configured = internal.settings.getLipSyncParameters() || [];
+    const lipIds = configured.length ? configured : ['ParamMouthOpenY'];
+    const indicesByName = Array.from(core._model.parameters.ids);
+    const lips = lipIds.map(name => indicesByName.indexOf(name)).filter(index => index >= 0);
+    internal.on('beforeModelUpdate', () => {
+        paintVoiceFace(model, core);
+        if (speech?.model === model || desktopVoice.active) {
+            const level = speech?.model === model ? voiceLevel() : desktopVoiceLevel();
+            if (speech?.model !== model && level > 0.01) {
+                const motion = desktopVoice.mouth;
+                const time = ((performance.now() - desktopVoice.started) / 1000) % (motion?.duration || 1);
+                for (const curve of motion?.curves || []) {
+                    const index = indicesByName.indexOf(curve.Id);
+                    if (index < 0 || lips.includes(index) || /MouthOpen/i.test(curve.Id)) continue;
+                    core.setParameterValueByIndex(index, talkCurveValue(curve.Segments, time));
+                }
+            }
+            for (const index of lips) core.setParameterValueByIndex(index, level, 0.85);
+        }
+        if (speech?.model !== model) {
+            applyReadingFace(core, indicesByName, lips, desktopVoice.face);
+        }
+    });
+    internal.update = (...args) => {
+        update(...args);
+        for (const index of indices) core._model.drawables.opacities[index] = 0;
+    };
+}
+
+function removeSpine(scene) {
+    if (!scene) return;
+    scene.layer.remove();
+    scene.player?.dispose();
+}
+
+// Numbered and project-specific rigs do not carry standard bone names.
+const spineRigAnchors = {
+    '526501': { torso: 'zm_zm2', eyes: ['yj6', 'yj1'], crown: 'tf11' },
+    '527801': { torso: 'bone6', eyes: ['bone27', 'bone29'], crown: 'bone37' }
+};
+
+function spinePortrait(player, url) {
+    const stem = url.match(/([^/]+)\.skel$/)?.[1];
+    const { skeleton, animationState } = player;
+    const rig = spineRigAnchors[stem];
+    const torso = rig ? skeleton.findBone(rig.torso) : skeleton.bones.find(
+        bone => /^(chest|upperchest|torso|spine2)$/i.test(bone.data.name)
+    );
+    const eyes = rig ? rig.eyes.map(name => skeleton.findBone(name)) : skeleton.bones.filter(
+        bone => /^(?:(?:left|right|l|r)[_.-]?)?eye(?:[_.-]?(?:l|r|left|right))?$/i.test(bone.data.name)
+    );
+    const crown = rig ? skeleton.findBone(rig.crown) : skeleton.bones.find(
+        bone => /^(?:head[_.-]?top|crown)$/i.test(bone.data.name)
+    );
+    if (!torso || eyes.length !== 2 || eyes.some(eye => !eye)) return null;
+
+    // Sample once in the neutral pose so idle motion never moves the camera.
+    skeleton.setToSetupPose();
+    animationState.apply(skeleton);
+    skeleton.updateWorldTransform(spine.Physics.update);
+    const eyesY = (eyes[0].worldY + eyes[1].worldY) / 2;
+    const headSpan = crown ? crown.worldY - eyesY : 0;
+    const nativeHeight = player.currentViewport.height;
+    const measuredHeight = headSpan / 0.135;
+    const height = measuredHeight > nativeHeight * 0.45 && measuredHeight < nativeHeight * 1.35
+        ? measuredHeight : nativeHeight;
+    return { x: torso.worldX, eyesY, height };
+}
+
+function frameSpine(scene) {
+    scene.layer.style.bottom = `${bottomInset}px`;
+    const width = character.clientWidth;
+    const height = character.clientHeight;
+    if (!width || !height) return;
+    const contentHeight = Math.max(1, height - bottomInset);
+    const base = scene.viewport;
+    const portrait = scene.portrait;
+    const worldPerPixel = (portrait ? portrait.height / height
+        : Math.max(base.width / width, base.height / contentHeight)) / framing.scale;
+    const viewWidth = worldPerPixel * width;
+    const viewHeight = worldPerPixel * contentHeight;
+    const x = portrait ? portrait.x : base.x + base.width / 2;
+    const y = portrait ? portrait.eyesY : base.y + base.height / 2;
+    const eyesFromBottom = portrait ? height * (1 - eyeLine) : contentHeight / 2;
+    Object.assign(scene.player.currentViewport, {
+        x: x - viewWidth * (0.5 + framing.x),
+        y: y - (eyesFromBottom - height * framing.y) * worldPerPixel,
+        width: viewWidth,
+        height: viewHeight,
+    });
+    scene.player.previousViewport = null;
+}
+
+function playSpine(url) {
+    const layer = document.createElement('div');
+    layer.className = 'spine-layer';
+    layer.style.visibility = 'hidden';
+    character.append(layer);
+    let player;
+    return new Promise((resolve, reject) => {
+        try {
+            player = new spine.SpinePlayer(layer, {
+                binaryUrl: url,
+                atlasUrl: url.replace(/\.skel$/, '.atlas'),
+                alpha: true,
+                premultipliedAlpha: false,
+                showControls: false,
+                update(instance) { animateSpineMouth(instance); },
+                viewport: { padLeft: 0, padRight: 0, padTop: 0, padBottom: 0 },
+                success(instance) {
+                    const animations = instance.skeleton.data.animations;
+                    const idle = animations.find(motion => /^idle$/i.test(motion.name)) ||
+                                 animations.find(motion => /idle/i.test(motion.name)) || animations[0];
+                    if (idle) {
+                        instance.setAnimation(idle.name, true);
+                        instance.play();
+                    }
+                    const viewport = { ...instance.currentViewport };
+                    const portrait = spinePortrait(instance, url);
+                    const modelId = url.match(/([^/]+)\.skel$/)?.[1];
+                    const aliases = { '526501': 'bq_zb', '527801': 'bone36' };
+                    const mouth = instance.skeleton.bones.find(
+                        bone => bone.data.name === aliases[modelId] || /^(?:mouth|jaw|bq_zb)$/i.test(bone.data.name)
+                    );
+                    resolve({ layer, player: instance, viewport, portrait, idle, mouth });
+                },
+                error(_instance, message) { reject(new Error(message)); }
+            });
+        } catch (error) {
+            reject(error);
+        }
+    }).catch(error => {
+        removeSpine({ layer, player });
+        throw error;
+    });
+}
+
+function hitTriangles(x, y, vertices, triangles) {
+    const side = (ax, ay, bx, by, cx, cy) => (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    for (let index = 0; index < triangles.length; index += 3) {
+        const a = triangles[index] * 2, b = triangles[index + 1] * 2, c = triangles[index + 2] * 2;
+        const ax = vertices[a], ay = vertices[a + 1], bx = vertices[b], by = vertices[b + 1];
+        const cx = vertices[c], cy = vertices[c + 1];
+        if (Math.abs(side(ax, ay, bx, by, cx, cy)) < 1e-6) continue;
+        const ab = side(ax, ay, bx, by, x, y);
+        const bc = side(bx, by, cx, cy, x, y);
+        const ca = side(cx, cy, ax, ay, x, y);
+        if ((ab >= 0 && bc >= 0 && ca >= 0) || (ab <= 0 && bc <= 0 && ca <= 0)) return true;
+    }
+    return false;
+}
+
+function hitCubism(model, x, y) {
+    const point = new PIXI.Point(x, y);
+    const { x: localX, y: localY } = model.toModelPosition(point);
+    const internal = model.internalModel;
+    const drawables = internal.coreModel._model.drawables;
+    for (let index = 0; index < drawables.ids.length; index++) {
+        if (drawables.opacities[index] < 0.2 || /bone/i.test(drawables.ids[index])) continue;
+        if (hitTriangles(localX, localY, internal.getDrawableVertices(index), drawables.indices[index])) return true;
+    }
+    return false;
+}
+
+const regionTriangles = [0, 1, 2, 2, 3, 0];
+function hitSpine({ player }, x, y) {
+    const canvas = player.canvas;
+    const bounds = canvas.getBoundingClientRect();
+    if (x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom) return false;
+    const camera = player.sceneRenderer.camera;
+    const worldX = camera.position.x + (x - bounds.left - bounds.width / 2) * camera.zoom * canvas.width / bounds.width;
+    const worldY = camera.position.y - (y - bounds.top - bounds.height / 2) * camera.zoom * canvas.height / bounds.height;
+    for (const slot of player.skeleton.drawOrder) {
+        const attachment = slot.getAttachment();
+        if (!slot.bone.active || slot.color.a < 0.2 || !attachment || attachment.color?.a < 0.2) continue;
+        if (attachment instanceof spine.RegionAttachment) {
+            const vertices = new Float32Array(8);
+            attachment.computeWorldVertices(slot, vertices, 0, 2);
+            if (hitTriangles(worldX, worldY, vertices, regionTriangles)) return true;
+        } else if (attachment instanceof spine.MeshAttachment) {
+            const count = attachment.worldVerticesLength;
+            const vertices = new Float32Array(count);
+            attachment.computeWorldVertices(slot, 0, count, vertices, 0, 2);
+            if (hitTriangles(worldX, worldY, vertices, attachment.triangles)) return true;
+        }
+    }
+    return false;
+}
+
+function showActionNotice(text) {
+    clearTimeout(noticeTimeout);
+    notice.textContent = text;
+    notice.hidden = false;
+    const url = activeModelUrl;
+    noticeTimeout = setTimeout(() => {
+        if (activeModelUrl === url) notice.hidden = true;
+    }, 3000);
+}
+
+function spineAction(scene) {
+    const { player, idle } = scene;
+    const state = player.animationState;
+    if (state.getCurrent(0)?.animation !== idle) return;
+    const eligible = player.skeleton.data.animations.filter(clip =>
+        clip !== idle && clip.duration > 0.1 && !/^(?:t_|fx_|ui_)/i.test(clip.name) &&
+        !/(?:^|_)(?:idle|loop|start|end|enter|exit|transition)(?:$|_)|\d$/i.test(clip.name)
+    );
+    const body = eligible.filter(clip => /^b_/i.test(clip.name));
+    const pool = body.length ? body : eligible;
+    const alternate = pool.filter(clip => clip.name !== scene.lastAction);
+    const options = alternate.length ? alternate : pool;
+    const action = options[Math.floor(Math.random() * options.length)];
+    if (!action || !idle) {
+        showActionNotice('此造型暂无可用的互动动作。');
+        return;
+    }
+    scene.lastAction = action.name;
+    // Only switch the track. SpinePlayer.setAnimation also changes the camera.
+    state.setAnimation(0, action.name, false);
+    state.addAnimation(0, idle.name, true, 0);
+}
+
+function positionBubble() {
+    if (!speech || bubble.hidden) return;
+    const width = character.clientWidth;
+    const height = character.clientHeight;
+    let x = width * (0.5 + framing.x);
+    let y = height * (0.324 + framing.y) - bottomInset;
+    if (current && anchors) {
+        x = current.x + anchors.x * current.scale.x;
+        y = current.y + anchors.eyesY * current.scale.y;
+    } else if (spineScene?.portrait) {
+        const { portrait, player } = spineScene;
+        const view = player.currentViewport;
+        x = (portrait.x - view.x) * width / view.width;
+        y = (height - bottomInset) * (1 - (portrait.eyesY - view.y) / view.height);
+    }
+    const gap = Math.min(height * 0.16 * framing.scale, width * 0.19);
+    const edge = Math.max(18, Math.min(76, width * 0.06));
+    // Measure the full paragraph before moving it so typing does not move the bubble.
+    bubble.style.left = '0px';
+    const bubbleWidth = bubble.offsetWidth;
+    const bubbleHeight = bubble.offsetHeight;
+    const right = x + gap;
+    const floor = height - bottomInset - bubbleHeight - 10;
+    const edgeZone = Math.max(gap + edge, width * 0.16);
+    const nearEdge = Math.min(x, width - x) < edgeZone || right + bubbleWidth > width - edge;
+    if (!nearEdge) {
+        bubble.dataset.placement = 'right';
+        bubble.style.left = `${right}px`;
+        bubble.style.top = `${Math.max(10, Math.min(y + height * 0.06, floor))}px`;
+        return;
+    }
+
+    const left = Math.max(edge, Math.min(x - bubbleWidth / 2, width - bubbleWidth - edge));
+    const belowFace = y + height * 0.20 * framing.scale;
+    const lowerBody = y + height * 0.45 * framing.scale;
+    const above = belowFace > floor;
+    const top = above
+        ? Math.max(10, y - height * 0.18 * framing.scale - bubbleHeight)
+        : Math.max(10, belowFace, Math.min(lowerBody - bubbleHeight / 2, floor));
+    bubble.dataset.placement = above ? 'above' : 'lower';
+    bubble.style.left = `${left}px`;
+    bubble.style.top = `${top}px`;
+    bubble.style.setProperty('--speech-tail-x', `${Math.min(bubbleWidth - 12, Math.max(12, x - left))}px`);
+}
+
+async function prepareSpeech(line) {
+    if (!line) return null;
+    try {
+        audioContext ||= new AudioContext();
+        if (audioContext.state !== 'running') await audioContext.resume();
+        const bytes = await new Promise((resolve, reject) => {
+            const request = new XMLHttpRequest();
+            request.open('GET', line.url);
+            request.responseType = 'arraybuffer';
+            request.onload = () => request.response?.byteLength ? resolve(request.response) : reject(new Error('Empty audio'));
+            request.onerror = () => reject(new Error('Cannot read English voice file'));
+            request.send();
+        });
+        return {
+            buffer: await audioContext.decodeAudioData(bytes), text: line.text,
+            mood: line.mood, pose: line.pose, face: line.face,
+        };
+    } catch (error) {
+        console.warn('L2D English voice', error);
+        return null;
+    }
+}
+
+const captionCharacters = new Intl.Segmenter('zh', { granularity: 'grapheme' });
+
+function captionParagraphs(text) {
+    return text.replace(/<br\s*\/?\s*>/gi, '\n')
+        .split(/\r\n?|[\n\u2028\u2029]/)
+        .map(line => line.trim()).filter(Boolean);
+}
+
+function captionSchedule(text, duration) {
+    const paragraphs = captionParagraphs(text);
+    const weights = paragraphs.map(part => [...captionCharacters.segment(part)].length + 3);
+    const total = weights.reduce((sum, weight) => sum + weight, 0);
+    let start = 0;
+    return paragraphs.map((part, index) => {
+        const length = duration * weights[index] / total;
+        const page = { text: part, start, length };
+        start += length;
+        return page;
+    });
+}
+
+function showCaption(line, text) {
+    const fragment = document.createDocumentFragment();
+    const glyphs = [];
+    for (const { segment } of captionCharacters.segment(text)) {
+        const span = document.createElement('span');
+        span.className = 'unrevealed';
+        span.textContent = segment;
+        fragment.append(span);
+        glyphs.push(span);
+    }
+    bubble.replaceChildren(fragment);
+    line.glyphs = glyphs;
+    line.revealed = 0;
+    positionBubble();
+}
+
+function tickCaption(line) {
+    if (speech !== line) return;
+    const elapsed = Math.max(0, audioContext.currentTime - line.startedAt);
+    while (line.page + 1 < line.pages.length && elapsed >= line.pages[line.page + 1].start) {
+        line.page++;
+        showCaption(line, line.pages[line.page].text);
+    }
+    const page = line.pages[line.page];
+    const typingTime = Math.max(0.015, Math.min(page.length * 0.84, line.glyphs.length * 0.045));
+    const count = Math.min(line.glyphs.length,
+        1 + Math.floor((elapsed - page.start) / typingTime * line.glyphs.length));
+    while (line.revealed < count) line.glyphs[line.revealed++].classList.remove('unrevealed');
+    line.captionFrame = requestAnimationFrame(() => tickCaption(line));
+}
+
+const FACE_FADE_MS = 210;
+const spineVoiceExpressions = {
+    warm: ['e_kaixin', 'e_lianhong'],
+    curious: ['e_chijing'],
+    somber: ['e_nanguo', 'e_moai'],
+    serious: ['e_yansu', 'e_shengqi'],
+    firm: ['e_shengqi', 'e_yansu'],
+};
+
+function startVoiceFace(line, prepared) {
+    const { mood, pose, face } = prepared;
+    if (!mood) return;
+    if (line.model) {
+        const internal = line.model.internalModel;
+        const core = internal.coreModel;
+        const ids = Array.from(core._model.parameters.ids);
+        const lipNames = new Set(internal.settings.getLipSyncParameters() || []);
+        const channels = Object.entries(pose || {}).flatMap(([name, value]) => {
+            const index = ids.indexOf(name);
+            return index >= 0 && Number.isFinite(value) ? [[index, value]] : [];
+        });
+        const expression = (face || []).flatMap(({ Id, Value, Blend }) => {
+            const index = ids.indexOf(Id);
+            if (index < 0 || !Number.isFinite(Value) || lipNames.has(Id) || /MouthOpen/i.test(Id)) {
+                return [];
+            }
+            return [[index, Value, Blend]];
+        });
+        if (channels.length || expression.length) {
+            voiceFace = {
+                line, channels, expression, started: performance.now(),
+                strength: mood === 'serious' ? 0.56 : 0.9,
+            };
+        }
+    } else if (line.spine) {
+        const { player } = line.spine;
+        const name = (spineVoiceExpressions[mood] || []).find(
+            candidate => player.skeleton.data.findAnimation(candidate)
+        );
+        if (name) {
+            const state = player.animationState;
+            state.setEmptyAnimation(1, 0);
+            const entry = state.addAnimation(1, name, true, 0);
+            entry.mixDuration = FACE_FADE_MS / 1000;
+            entry.alpha = mood === 'serious' ? 0.56 : 0.9;
+            line.faceTrack = entry;
+        }
+    }
+}
+
+function paintVoiceFace(model, core) {
+    if (voiceFace?.line.model !== model) return;
+    const now = performance.now();
+    const face = voiceFace;
+    const rampIn = Math.min(1, (now - face.started) / FACE_FADE_MS);
+    const rampOut = face.ended === undefined ? 1 : Math.max(0, 1 - (now - face.ended) / FACE_FADE_MS);
+    const alpha = face.strength * rampIn * rampOut;
+    if (rampOut === 0) {
+        voiceFace = undefined;
+        return;
+    }
+    for (const [index, value] of face.channels) core.setParameterValueByIndex(index, value, alpha);
+    const expressionAlpha = rampIn * rampOut;
+    for (const [index, value, blend] of face.expression) {
+        if (blend === 'Multiply') core.multiplyParameterValueByIndex(index, value, expressionAlpha);
+        else if (blend === 'Overwrite') core.setParameterValueByIndex(index, value, expressionAlpha);
+        // The numeric Blend fields in UTTU's exports follow its additive fallback.
+        else core.addParameterValueByIndex(index, value, expressionAlpha);
+    }
+}
+
+function stopVoiceFace(line) {
+    if (voiceFace?.line === line) voiceFace.ended = performance.now();
+    if (line.faceTrack) {
+        const state = line.spine.player.animationState;
+        if (state.getCurrent(1) === line.faceTrack || state.getCurrent(1)?.next === line.faceTrack) {
+            state.setEmptyAnimation(1, FACE_FADE_MS / 1000);
+        }
+    }
+}
+
+function beginSpeech(prepared, model, spineModel) {
+    if (!prepared) return;
+    const source = audioContext.createBufferSource();
+    const analyser = audioContext.createAnalyser();
+    analyser.fftSize = 512;
+    source.buffer = prepared.buffer;
+    source.connect(analyser);
+    analyser.connect(audioContext.destination);
+    const line = {
+        source, analyser, model, spine: spineModel,
+        samples: new Float32Array(analyser.fftSize), level: 0,
+    };
+    speech = line;
+    line.pages = captionSchedule(prepared.text, prepared.buffer.duration);
+    line.page = 0;
+    source.onended = () => {
+        if (speech === line) endSpeech();
+    };
+    line.startedAt = audioContext.currentTime;
+    source.start(line.startedAt);
+    startVoiceFace(line, prepared);
+    if (line.pages.length) {
+        bubble.hidden = false;
+        showCaption(line, line.pages[0].text);
+        tickCaption(line);
+    }
+}
+
+function endSpeech() {
+    const line = speech;
+    speech = undefined;
+    bubble.hidden = true;
+    bubble.replaceChildren();
+    if (!line) return;
+    stopVoiceFace(line);
+    cancelAnimationFrame(line.captionFrame);
+    line.source.onended = null;
+    try { line.source.stop(); } catch {}
+    line.source.disconnect();
+    line.analyser.disconnect();
+}
+
+function voiceLevel() {
+    if (!speech) return 0;
+    speech.analyser.getFloatTimeDomainData(speech.samples);
+    let energy = 0;
+    for (const sample of speech.samples) energy += sample * sample;
+    const rms = Math.sqrt(energy / speech.samples.length);
+    const target = Math.min(1, Math.max(0, (rms - 0.015) * 5));
+    speech.level += (target - speech.level) * (target > speech.level ? 0.6 : 0.3);
+    return speech.level;
+}
+
+function animateSpineMouth(player) {
+    if (spineScene?.player !== player || !spineScene.mouth) return;
+    const speaking = speech?.spine === spineScene;
+    if (!speaking && !desktopVoice.active) return;
+    const mouth = spineScene.mouth;
+    const original = mouth.scaleY;
+    const level = speaking ? voiceLevel() : desktopVoiceLevel();
+    mouth.scaleY = original * (0.8 + 1.1 * level);
+    player.skeleton.updateWorldTransform(spine.Physics.pose);
+    mouth.scaleY = original;
+}
+
+window.clickCharacter = function (x, y) {
+    if (!activeModelUrl || activeModelUrl !== desired || pendingAction || speech) return;
+    if (spineScene) {
+        if (spineScene.player.animationState.getCurrent(0)?.animation !== spineScene.idle ||
+            !hitSpine(spineScene, x, y)) return;
+    } else {
+        if (!current || !hitCubism(current, x, y)) return;
+        const manager = current.internalModel.motionManager;
+        if (manager.state.currentGroup && manager.state.currentGroup !== 'Idle') return;
+    }
+    const token = ++actionToken;
+    pendingAction = { token, model: current, spine: spineScene };
+    return { token, spine: Boolean(spineScene) };
+};
+
+async function cubismAction(model, url, request) {
+    if (!url) return false;
+    const manager = model.internalModel.motionManager;
+    const group = 'DeskInteraction:' + url;
+    if (!manager.definitions[group]) {
+        manager.definitions[group] = [{ File: url }];
+        manager.motionGroups[group] = [];
+    }
+    const clip = await manager.loadMotion(group, 0);
+    if (pendingAction !== request) return false;
+    if (!clip) {
+        delete manager.definitions[group];
+        delete manager.motionGroups[group];
+        return false;
+    }
+    clip.setIsLoop(false);
+    return model.motion(group, 0, PIXI.live2d.MotionPriority.FORCE);
+}
+
+window.playCharacterAction = async function (token, url, line) {
+    if (pendingAction?.token !== token) return;
+    const request = pendingAction;
+    try {
+        const prepared = await prepareSpeech(line);
+        if (pendingAction !== request) return;
+        if (request.spine) {
+            spineAction(request.spine);
+        } else {
+            try {
+                const played = await cubismAction(request.model, url, request);
+                if (!played && !prepared && pendingAction === request) {
+                    showActionNotice('暂时无法加载此造型的互动动作。');
+                }
+            } catch (error) {
+                console.warn('L2D interaction', error);
+            }
+        }
+        if (pendingAction === request) beginSpeech(prepared, request.model, request.spine);
+    } finally {
+        if (pendingAction === request) pendingAction = undefined;
+    }
+};
+
+window.setScene = async function (scene) {
+    if (scene.wallpaper) wallpaper.src = scene.wallpaper;
+    else wallpaper.removeAttribute('src');
+    const nextInset = Math.max(0, scene.bottomInset || 0);
+    const nextFraming = {
+        x: (scene.framing?.x || 0) / 100,
+        y: (scene.framing?.y || 0) / 100,
+        scale: (scene.framing?.scale || 100) / 100
+    };
+    const changed = nextInset !== bottomInset || nextFraming.x !== framing.x ||
+        nextFraming.y !== framing.y || nextFraming.scale !== framing.scale;
+    bottomInset = nextInset;
+    framing = nextFraming;
+    if (desired === scene.model && desired) {
+        if (changed) frameModel();
+        return;
+    }
+    desired = scene.model;
+    activeModelUrl = undefined;
+    pendingAction = undefined;
+    endSpeech();
+    voiceFace = undefined;
+    clearTimeout(noticeTimeout);
+    const request = ++requestId;
+    notice.hidden = true;
+
+    if (!desired) {
+        removeSpine(spineScene);
+        spineScene = undefined;
+        current?.destroy();
+        current = undefined;
+        notice.textContent = "暂无角色模型。请在「人物 → UTTU 人物」中下载角色。";
+        notice.hidden = false;
+        return;
+    }
+
+    let model;
+    try {
+        if (scene.model.endsWith('.skel')) {
+            if (!window.spine?.SpinePlayer) throw new Error('Missing Spine Player');
+            const prepared = await playSpine(scene.model);
+            if (request !== requestId) {
+                removeSpine(prepared);
+                return;
+            }
+            current?.destroy();
+            current = undefined;
+            removeSpine(spineScene);
+            spineScene = prepared;
+            activeModelUrl = scene.model;
+            prepared.layer.style.visibility = 'visible';
+            frameModel();
+            return;
+        }
+        if (!window.PIXI?.live2d?.Live2DModel || !window.Live2DCubismCore) throw new Error("Missing Cubism runtime");
+        if (!renderer) {
+            renderer = new PIXI.Application({ backgroundAlpha: 0, antialias: true });
+            character.append(renderer.view);
+        }
+        model = await PIXI.live2d.Live2DModel.from(scene.model, {
+            autoInteract: false,
+            motionPreload: 'IDLE'
+        });
+        if (request !== requestId) {
+            model.destroy();
+            return;
+        }
+        const idleMotion = await model.internalModel.motionManager.loadMotion('Idle', 0);
+        if (request !== requestId) {
+            model.destroy();
+            return;
+        }
+        idleMotion?.setIsLoop(true);
+        await model.motion('Idle', 0, PIXI.live2d.MotionPriority.FORCE);
+        if (request !== requestId) {
+            model.destroy();
+            return;
+        }
+        let nextAnchors = null;
+        try {
+            nextAnchors = portraitAnchors(model);
+        } catch (error) {
+            console.warn('L2D portrait anchors unavailable', error);
+        }
+        hideRigMarkers(model);
+        renderer.stage.addChild(model);
+        current?.destroy();
+        current = model;
+        activeModelUrl = scene.model;
+        removeSpine(spineScene);
+        spineScene = undefined;
+        anchors = nextAnchors;
+        frameModel();
+    } catch (error) {
+        if (request !== requestId) return;
+        console.error(error);
+        model?.destroy();
+        if (current === model) current = undefined;
+        desired = undefined;
+        notice.textContent = error.message.startsWith('Missing ') ? '缺少角色渲染组件，请按 README 安装运行库。' : '角色动画加载失败，请重新选择造型。';
+        notice.hidden = false;
+    }
+};
+</script>
+</html>
+
+
+
+
+
