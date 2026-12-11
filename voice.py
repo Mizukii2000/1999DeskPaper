@@ -178,11 +178,21 @@ FACE_CHANNEL = re.compile(r"Param(?:MouthForm|Brow|Eye[LR]|kx|bq|Cheek|Blush|Fac
 
 
 @lru_cache(maxsize=4)
-def voice_moods(assets):
+def _load_moods(path, stamp):
     try:
-        return json.loads((assets / "voices" / "moods.json").read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+
+
+def voice_moods(assets):
+    # Keyed on file mtime so editing moods.json takes effect without a restart.
+    path = assets / "voices" / "moods.json"
+    try:
+        stamp = path.stat().st_mtime
+    except OSError:
+        return {}
+    return _load_moods(path, stamp)
 
 
 def voice_mood(slug, transcript, assets):

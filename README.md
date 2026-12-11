@@ -4,27 +4,30 @@ Windows 互动壁纸工具。支持本地壁纸、角色动画、点击语音和
 
 ## 安装和启动
 
-1. 安装 Windows 版 64 位 Python 3.13，安装时勾选 **Add Python to PATH**。
-2. 将仓库解压到当前用户可写的目录，例如文档文件夹。
-3. 双击 `setup.bat`。脚本会在项目内创建 `.venv` 并安装依赖。
-4. 双击 `launch.bat`。在命令行运行 `launch.bat --preview` 可使用普通窗口预览。
-5. 从右上角打开「壁纸」或「人物」。本地壁纸可通过壁纸面板导入，在线目录需要网络。人物下载后，可在 L2D 抽屉切换造型，在「人物 → 本地资源」右键删除普通已下载角色。
+1. 解压zip文件到文档等可写目录。
+2. 如果双击 `launch.bat` 时弹出「打开文件 - 安全警告」（提示无法验证发布者），先双击同目录下的 `解除锁定.bat` 运行一次，再启动即可不再提示。
+3. 双击 `launch.bat`。首次会联网安装依赖。缺少 Python 时，按提示输入 `Y`，由 Windows 包管理器安装。
 
-纯源码安装首次启动会显示纯色背景；未安装模型时会显示提示。壁纸下载保存到 `assets/backgrounds`，角色素材保存到 `assets/characters`，个人设置写入 `%LOCALAPPDATA%/1999Desk`。
+启动后，从右上角打开「壁纸」或「人物」。第一次启动时，程序会自动下载角色渲染运行库（下表的四个脚本，约 1.4 MB）。之后进入「人物」面板点击玛尔莎卡片，程序会自行下载她的模型、动作和语音。
 
-## 可选角色运行库
+## 角色运行库
 
-从各项目的官方渠道获取与你的模型兼容的版本，并遵循其使用和发布条款。放好文件后重启 1999Desk。
+程序首次启动时自动从各项目的官方 CDN 下载下列文件到 `assets/characters/l2d/`。若网络不可用，也可以手动放置，放好后重启 1999Desk。
 
 | 文件位置 | 来源 |
-| --- | --- |
+| -------- | --- |
 | `assets/characters/l2d/cubism/core.js` | [Live2D Cubism SDK for Web](https://www.live2d.com/en/sdk/download/web/) 自带的 Core 浏览器脚本 |
 | `assets/characters/l2d/cubism/pixi.js` | [PixiJS v6.5.10](https://github.com/pixijs/pixijs/releases/tag/v6.5.10) 浏览器构建 |
 | `assets/characters/l2d/cubism/display.js` | [pixi-live2d-display](https://github.com/guansss/pixi-live2d-display) 的 Cubism 4 浏览器构建，须提供 `PIXI.live2d.Live2DModel` |
 | `assets/characters/l2d/spine-player.js` | [Spine Web Player](https://esotericsoftware.com/spine-player)，版本须匹配所用 Spine 模型 |
 
+## 卸载
+
+双击 `uninstall.bat`。会弹出确认窗口：先确认退出当前项目的 1999Desk 并清除对应的开机自启动，再询问是否删除用户设置和缓存（默认保留）。需要完全移除时，再删除解压目录，其中包含程序、虚拟环境和已下载的素材。
+
 ## 公开仓库包含什么
 
-公开仓库提交程序源码、安装脚本、依赖清单和说明。`.gitignore` 会排除第三方运行库、模型、贴图、语音、壁纸、图标、字体和资源缓存。发布前用 `git status --short` 检查待提交文件，已有 Git 历史时也要检查已跟踪文件与历史对象。源码和第三方素材说明见 [原项目许可说明](assets/license.txt)。
+公开仓库提交程序源码、安装脚本、依赖清单、说明和程序图标。`.gitignore` 会排除第三方运行库、模型、贴图、语音、壁纸、字体和资源缓存。发布前用 `git status --short` 检查待提交文件，已有 Git 历史时也要检查已跟踪文件与历史对象。源码和第三方素材说明见 [原项目许可说明](assets/license.txt)。
 
 游戏素材和第三方脚本有各自的权利人和条款。当前发布清单排除这些文件。Live2D Core 与 Spine 的运行和分发条件分别见 [Live2D 官方 Core 说明](https://docs.live2d.com/en/cubism-sdk-manual/cubism-core/) 和 [Spine Editor 及 Runtimes 许可](https://esotericsoftware.com/spine-editor-license)。
+

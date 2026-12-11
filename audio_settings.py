@@ -10,7 +10,7 @@ def mouth_options(stem, cache=""):
     assets = Path(__file__).parent / "assets" / "characters"
     paths = list((assets / "l2d" / "expressions" / str(stem)).glob("t_*.motion3.json"))
     if cache:
-        paths.extend((Path(cache) / "interactions" / str(stem) / "motions").glob("t_*.motion3.json"))
+        paths.extend((Path(cache) / "l2d" / "interactions" / str(stem) / "motions").glob("t_*.motion3.json"))
     paths.extend((assets / "l2d" / "talk" / str(stem)).glob("t_*.motion3.json"))
     options = {}
     for path in sorted(paths):
@@ -32,10 +32,10 @@ def expression_options(stem, cache=""):
     assets = Path(__file__).parent / "assets" / "characters"
     paths = list((assets / "l2d" / "facial-expressions" / str(stem)).glob("*.exp3.json"))
     if cache:
-        paths.extend((Path(cache) / "interactions" / str(stem) / "expressions").glob("*.exp3.json"))
+        paths.extend((Path(cache) / "l2d" / "interactions" / str(stem) / "expressions").glob("*.exp3.json"))
     entries = []
     catalog = assets / "l2d" / "facial-expressions" / str(stem) / "catalog.json"
-    cached_catalog = Path(cache) / "interactions" / str(stem) / "catalog.json"
+    cached_catalog = Path(cache) / "l2d" / "interactions" / str(stem) / "catalog.json" if cache else Path()
     try:
         if catalog.is_file():
             entries = json.loads(catalog.read_text(encoding="utf-8"))

@@ -6,24 +6,27 @@ from pathlib import Path
 import sys
 import winreg
 
-from PySide6.QtCore import QByteArray, QEvent, QPoint, QSize, Qt, QStandardPaths, QTimer, QUrl, Slot
+from PySide6.QtCore import QByteArray, QEvent, QPoint, QSize, Qt, QStandardPaths, QThread, QTimer, QUrl, Slot
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QCursor, QFontDatabase, QIcon, QPainter, QPainterPath, QPixmap
 
 from library import PanelDialog, ResourceLibrary, submit
 from audio_settings import AudioFollow, AudioSettings, mouth_options, expression_options
 import uttu
 import voice
+import character_assets
 from PySide6.QtWebEngineCore import QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QMenu,
-    QPushButton, QScrollArea, QSpinBox, QStyle, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QMessageBox, QPushButton, QScrollArea, QSpinBox, QStyle, QSystemTrayIcon,
+    QVBoxLayout, QWidget,
 )
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "assets"
 CHARACTERS = ASSETS / "characters"
-DEFAULT = ASSETS / "backgrounds" / "1_0" / "0xiangzinei.png"
+DEFAULT = ASSETS / "backgrounds" / "1_0" / "0xiangzinei.webp"
 APP_ICON = ASSETS / "1999desk.ico"
 STARTUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_NAME = "1999DeskPaper"
@@ -278,6 +281,45 @@ class DragSpinBox(QSpinBox):
         self.dragging = False
 
 
+def set_app_user_model_id(app_id="1999Desk.Paper"):
+    """Give the process its own taskbar identity so Windows shows our icon
+    instead of grouping it under the Python interpreter."""
+    try:
+        shell32 = C.WinDLL("shell32", use_last_error=True)
+        shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = (W.LPCWSTR,)
+        shell32.SetCurrentProcessExplicitAppUserModelID.restype = C.c_long
+        shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except (AttributeError, OSError):
+        pass
+
+
+def acquire_single_instance(name="1999Desk.SingleInstance"):
+    """Claim the single-instance slot.
+
+    Returns (server, None) when this process is the first instance, or
+    (None, socket) when another instance already owns the slot (the socket has
+    already been told to bring the existing window forward).
+    """
+    # Retry briefly: a sibling launched at the same moment may still be binding.
+    for attempt in range(6):
+        probe = QLocalSocket()
+        probe.connectToServer(name)
+        if probe.waitForConnected(300):
+            probe.write(b"activate")
+            probe.flush()
+            probe.waitForBytesWritten(300)
+            probe.disconnectFromServer()
+            return None, probe
+        server = QLocalServer()
+        if server.listen(name):
+            return server, None
+        # listen failed: either a live server owns it, or a stale file exists.
+        if attempt == 0:
+            QLocalServer.removeServer(name)
+        QThread.msleep(120)
+    return None, None
+
+
 def desktop_host():
     user = C.WinDLL("user32", use_last_error=True)
     user.FindWindowW.argtypes = (W.LPCWSTR, W.LPCWSTR)
@@ -414,7 +456,9 @@ class Desk(QWidget):
     default_wallpaper = DEFAULT
     character_assets = CHARACTERS
     builtin_models = MODELS
-    builtin_portrait = CHARACTERS / "l2d" / "legacy-spine" / "marsha" / "headicon.webp"
+    # Portrait shown on marsha's card: use the bundled variant thumbnail when
+    # present, otherwise fall back to the default variant stem.
+    builtin_portrait = CHARACTERS / "l2d" / "l2d-thumbs" / f"{MODELS['默认'][1]}.webp"
 
     def __init__(self, preview):
         super().__init__()
@@ -816,8 +860,7 @@ class Desk(QWidget):
     def use_character(self, slug):
         self.state["character"] = slug
         if slug == "marsha":
-            record = self.state.get("characters", {}).get(slug)
-            selected = record["default"] if record and not (CHARACTERS / "l2d" / "cubism" / "312701" / "312701.model3.json").is_file() else "默认"
+            selected = "默认"
         elif slug:
             selected = self.state["characters"][slug]["default"]
         else:
@@ -927,11 +970,75 @@ class Desk(QWidget):
         self.position_menu()
 
 
+def ensure_runtime_ready():
+    """Fetch the browser runtimes on first launch without blocking silently.
+
+    Shows a small status window while downloading so a fresh checkout does not
+    look frozen. Returns True on success, False when the download failed.
+    """
+    if character_assets.runtime_present(CHARACTERS):
+        return True
+
+    splash = QWidget(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                     | Qt.WindowType.WindowStaysOnTopHint)
+    splash.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    splash.setFixedSize(320, 92)
+    card = QLabel("正在准备角色运行库…", splash)
+    card.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    card.setStyleSheet(
+        "background:#1c1b1a; color:#e9ded0; border:1px solid #615147;"
+        "border-radius:8px; font:14px 'Microsoft YaHei';"
+    )
+    card.setGeometry(0, 0, 320, 92)
+    area = QApplication.primaryScreen().availableGeometry()
+    splash.move(area.center().x() - 160, area.center().y() - 46)
+    splash.show()
+
+    def report(message):
+        card.setText(message)
+        QApplication.processEvents()
+
+    ok = True
+    try:
+        character_assets.download_runtime(CHARACTERS, report)
+    except (OSError, ValueError):
+        ok = False
+    splash.close()
+    return ok
+
+
 if __name__ == "__main__":
+    set_app_user_model_id()
     app = QApplication(sys.argv)
     app.setApplicationName("1999Desk")
     app.setQuitOnLastWindowClosed(False)
+
+    server, existing = acquire_single_instance()
+    if existing is not None or server is None:
+        # Another instance is already running; it has been asked to come forward.
+        sys.exit(0)
+
+    if not ensure_runtime_ready():
+        QMessageBox.warning(
+            None, "1999Desk",
+            "角色运行库下载失败，角色将无法显示。\n\n"
+            "请检查网络后重新启动，或按 README 的「可选角色运行库」手动放置。",
+        )
+
     desk = Desk("--preview" in sys.argv)
+
+    def activated():
+        while server.hasPendingConnections():
+            connection = server.nextPendingConnection()
+            connection.readAll()
+            connection.disconnectFromServer()
+        if desk.isMinimized():
+            desk.showNormal()
+        desk.raise_()
+        desk.activateWindow()
+        desk.show_menu()
+
+    server.newConnection.connect(activated)
     sys.exit(app.exec())
 
 

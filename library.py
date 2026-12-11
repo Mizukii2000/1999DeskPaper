@@ -303,7 +303,11 @@ class ResourceLibrary(PanelDialog):
         elif group:
             items = self.catalog[group]
         elif self.people:
-            items = [("玛尔莎", "marsha", "")]
+            marsha_thumb = ""
+            record = self.desk.state.get("characters", {}).get("marsha")
+            if record and record.get("thumb"):
+                marsha_thumb = record["thumb"]
+            items = [("玛尔莎", "marsha", marsha_thumb)]
             for slug, record in self.desk.state.get("characters", {}).items():
                 if slug != "marsha":
                     items.append((record["title"], slug, record.get("thumb", "")))
@@ -329,7 +333,7 @@ class ResourceLibrary(PanelDialog):
             card.setIconSize(QSize(84, 84) if self.people else QSize(208, 116))
             card.setMinimumSize(142 if self.people else 212, 115 if self.people else 146)
             card.clicked.connect(partial(self.activate, item, group))
-            if self.people and not group and key != "marsha":
+            if self.people and not group:
                 card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
                 card.customContextMenuRequested.connect(partial(self.character_menu, card, title, key))
             cols = 4 if self.people else 3
@@ -346,11 +350,70 @@ class ResourceLibrary(PanelDialog):
         if not self.people:
             self.pack.setEnabled(bool(group) and not self.busy)
 
+    def verify_character(self, title, slug):
+        """Re-check the character against the website and fill in anything missing,
+        including variants, motions, expressions and voices added upstream."""
+        record = self.desk.state.get("characters", {}).get(slug) or {}
+        before_stems = set(record.get("resource_stems", ())) | {
+            stem for _, stem in record.get("variants", ())
+        }
+        before_voices = (record.get("bundle") or {}).get("voices", 0)
+        thumb = record.get("thumb", "")
+        current = self.desk.current_stem() if self.desk.state.get("character") == slug else None
+
+        def verify():
+            return character_assets.install_character(
+                slug, self.desk.character_assets,
+                self.desk.character_assets, self.bundle_progress.emit
+            )
+
+        def verified(result):
+            result.setdefault("title", record.get("title") or title)
+            result.setdefault("thumb", record.get("thumb") or thumb)
+            self.desk.state.setdefault("characters", {})[slug] = result
+            if current and self.desk.state.get("character") == slug:
+                self.desk.save_scene()
+            self.render()
+            after_stems = set(result.get("resource_stems", ())) | {
+                stem for _, stem in result.get("variants", ())
+            }
+            new_stems = after_stems - before_stems
+            pack = result.get("bundle") or {}
+            new_voices = max(0, pack.get("voices", 0) - before_voices)
+            notes = []
+            notes.append(f"新增造型 {len(new_stems)}" if new_stems else "造型无变化")
+            notes.append(f"新增语音 {new_voices}" if new_voices else "语音无变化")
+            if pack.get("failed"):
+                notes.append("仍需补齐：" + "、".join(pack["failed"]))
+            if pack.get("unavailable") or pack.get("missing_files"):
+                count = len(pack.get("unavailable", ())) + pack.get("missing_files", 0)
+                notes.append(f"来源站缺少 {count} 项")
+            complete = not new_stems and not new_voices and not pack.get("failed") and not (
+                pack.get("unavailable") or pack.get("missing_files")
+            )
+            if complete:
+                notes.insert(0, "已是最新")
+            self.status.setText(f"「{title}」" + " · ".join(notes))
+
+        self.run_task(verify, verified, f"正在对照网页检查「{title}」…", card_key=slug)
+
     def character_menu(self, card, title, slug, position):
         menu = QMenu(self)
-        remove = menu.addAction("删除角色")
-        remove.setEnabled(not self.busy)
-        if menu.exec(card.mapToGlobal(position)) != remove:
+        verify = menu.addAction("检查完整性")
+        verify.setEnabled(not self.busy)
+        # Hide the delete item when this is the last remaining character in the list.
+        characters = self.desk.state.get("characters", {})
+        count = 1 + sum(1 for slug_key in characters if slug_key != "marsha")
+        remove = None
+        if count > 1:
+            menu.addSeparator()
+            remove = menu.addAction("删除角色")
+            remove.setEnabled(not self.busy)
+        chosen = menu.exec(card.mapToGlobal(position))
+        if chosen == verify:
+            self.verify_character(title, slug)
+            return
+        if not remove or chosen != remove:
             return
         if QMessageBox.question(
             self, "删除角色", f"删除「{title}」及其已下载的语音、模型和动作？",
@@ -415,8 +478,14 @@ class ResourceLibrary(PanelDialog):
                 return
             record = self.desk.state.get("characters", {}).get(key)
             retry = group and record and record.get("bundle", {}).get("complete") is False
-            builtin = key == "marsha" and character_assets.bundled_variant("312701", self.desk.character_assets)
-            if (builtin or record or (key == "marsha" and not group)) and not retry:
+            # A character can be selected directly only when its model files are
+            # still on disk; otherwise the click must fill in whatever is missing.
+            present = False
+            if record:
+                present = character_assets.library_complete(record, self.desk.character_assets)
+            elif key == "marsha":
+                present = character_assets.variant_present("312701", self.desk.character_assets)
+            if present and not retry:
                 self.desk.use_character(key)
                 self.accept()
                 return

@@ -51,6 +51,25 @@ def bundled_variant(stem, assets):
     return None
 
 
+def variant_present(stem, assets):
+    """A variant is usable only when its model file ships inside assets."""
+    if not stem:
+        return False
+    for suffix, directory in ((".model3.json", "cubism"), (".skel", "spine"),
+                              (".model3.json", "models")):
+        if (assets / "l2d" / directory / stem / (stem + suffix)).is_file():
+            return True
+    return False
+
+
+def library_complete(record, assets):
+    """True when every recorded variant model is present on disk."""
+    if not record:
+        return False
+    stems = record.get("resource_stems") or [stem for _, stem in record.get("variants", ())]
+    return bool(stems) and all(variant_present(stem, assets) for stem in stems)
+
+
 def install_character(slug, cache, assets, report):
     with pack_gate:
         lock = pack_locks.setdefault(slug, Lock())
@@ -131,3 +150,48 @@ def download_character(slug, cache, assets, report):
             "missing_files": missing_files,
         },
     }
+
+
+# Browser runtimes required by stage.html. They are not redistributed with the
+# source, so a fresh checkout fetches them once from their official CDNs.
+RUNTIME_FILES = (
+    ("cubism/core.js",
+     "https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js",
+     207155),
+    ("cubism/pixi.js",
+     "https://cdn.jsdelivr.net/npm/pixi.js@6.5.10/dist/browser/pixi.min.js",
+     460333),
+    ("cubism/display.js",
+     "https://cdn.jsdelivr.net/npm/pixi-live2d-display@0.4.0/dist/cubism4.min.js",
+     119922),
+    ("spine-player.js",
+     "https://cdn.jsdelivr.net/npm/@esotericsoftware/spine-player@4.2.51/dist/iife/spine-player.js",
+     605272),
+)
+
+
+def runtime_present(assets):
+    """True when every required runtime script exists and is non-empty."""
+    l2d = assets / "l2d"
+    return all((l2d / name).is_file() and (l2d / name).stat().st_size > 0
+               for name, _, _ in RUNTIME_FILES)
+
+
+def download_runtime(assets, report=lambda _message: None):
+    """Fetch the missing browser runtimes into assets/l2d.
+
+    Returns the list of file names written. Existing files are left untouched,
+    so this is safe to call on every launch.
+    """
+    l2d = assets / "l2d"
+    written = []
+    for name, url, _expected in RUNTIME_FILES:
+        target = l2d / name
+        if target.is_file() and target.stat().st_size > 0:
+            continue
+        report(f"正在下载运行库 {name.rsplit('/', 1)[-1]}…")
+        uttu.download(url, target)
+        if not target.is_file() or target.stat().st_size < 1024:
+            raise OSError(f"运行库下载不完整：{name}")
+        written.append(name)
+    return written
