@@ -4,5 +4,6 @@
 *.py[cod]
 /assets/*
 !/assets/license.txt
+!/assets/1999desk.ico
 *.tmp
 .env
