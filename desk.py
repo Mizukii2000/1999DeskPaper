@@ -1140,11 +1140,13 @@ if __name__ == "__main__":
             desk.state.setdefault("characters", {})[picked] = picked_record
         desk.use_character(picked)
         desk.save_scene()
-    try:
-        mark.parent.mkdir(parents=True, exist_ok=True)
-        mark.write_text("1", encoding="utf-8")
-    except OSError:
-        pass
+        # Only record the picker as done once a character was actually chosen,
+        # otherwise a launch that never showed it would suppress it forever.
+        try:
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.write_text("1", encoding="utf-8")
+        except OSError:
+            pass
 
     def activated():
         while server.hasPendingConnections():
