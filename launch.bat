@@ -2,6 +2,12 @@
 setlocal
 cd /d "%~dp0"
 
+rem ---- Clear the "downloaded from the internet" mark once ----
+rem Windows stamps every file in a downloaded zip with Zone.Identifier and
+rem warns before running launch.bat. Unblocking here means the user only has to
+rem accept that warning a single time; a marker file makes it a one-off.
+if not exist "%~dp0.unblocked" call :unblock
+
 set "VENV_PYTHON=%~dp0.venv\Scripts\python.exe"
 
 rem ---- Fast path: an existing env with QtWebEngine can launch right away ----
@@ -73,3 +79,10 @@ echo.
 echo Setup failed. Check that Python is on PATH and PyPI is reachable.
 pause
 exit /b 1
+
+:unblock
+rem Strip Zone.Identifier from our own files so Windows stops warning.
+rem .venv is skipped: pip output is large and never executed directly.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$r='%~dp0'; Get-ChildItem -LiteralPath $r -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\\.venv\\' -and $_.FullName -notmatch '\\__pycache__\\' -and $_.Name -ne '.unblocked' } | ForEach-Object { if (Get-Item -LiteralPath $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue) { Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue } }" >nul 2>&1
+>>"%~dp0.unblocked" echo done
+exit /b 0
