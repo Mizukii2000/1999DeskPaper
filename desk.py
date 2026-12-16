@@ -264,17 +264,18 @@ def pin_above_desktop(menu):
             return
 
 
-def menu_icon(name):
+def menu_icon(name, *, icon_path=None):
+    path = ICON_PATHS[name] if icon_path is None else icon_path
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" '
            f'viewBox="0 0 24 24" fill="none" stroke="#efd6b8" stroke-width="1.5" '
-           f'stroke-linecap="round" stroke-linejoin="round">{ICON_PATHS[name]}</svg>')
+           f'stroke-linecap="round" stroke-linejoin="round">{path}</svg>')
     image = QPixmap()
     image.loadFromData(QByteArray(svg.encode()), "SVG")
     return QIcon(image)
 
 
-def menu_button(icon, label):
-    button = QPushButton(menu_icon(icon), "")
+def menu_button(icon, label, *, icon_path=None):
+    button = QPushButton(menu_icon(icon, icon_path=icon_path), "")
     button.setObjectName("menuIcon")
     button.setFixedSize(42, 42)
     icon_size = 18 if icon == "settings" else 22
@@ -437,9 +438,10 @@ def attach_to_desktop(widget, geometry, host=None):
     return True
 
 
-def startup_command():
+def startup_command(*, legacy=False):
     command_shell = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
-    return f'"{command_shell}" /d /s /c ""{ROOT / "launch.bat"}""'
+    argument = "" if legacy else " --autostart"
+    return f'"{command_shell}" /d /s /c ""{ROOT / "launch.bat"}"{argument}"' 
 
 
 def startup_enabled():
@@ -448,7 +450,7 @@ def startup_enabled():
             command, _ = winreg.QueryValueEx(key, STARTUP_NAME)
     except FileNotFoundError:
         return False
-    return command == startup_command()
+    return command in (startup_command(), startup_command(legacy=True))
 
 
 def set_startup(enabled):
@@ -463,6 +465,16 @@ def set_startup(enabled):
             pass
 
 
+class SystemPowerStatus(C.Structure):
+    _fields_ = [("ac_line_status", C.c_ubyte), ("battery_flag", C.c_ubyte),
+                ("battery_percent", C.c_ubyte), ("system_status_flag", C.c_ubyte),
+                ("battery_life_time", W.DWORD), ("battery_full_life_time", W.DWORD)]
+
+
+class ForegroundMonitor(C.Structure):
+    _fields_ = [("size", W.DWORD), ("screen", W.RECT), ("work", W.RECT), ("flags", W.DWORD)]
+
+
 class DesktopClicks:
     DESKTOP_CLASSES = {"Progman", "WorkerW", "SHELLDLL_DefView", "SysListView32"}
 
@@ -473,6 +485,15 @@ class DesktopClicks:
         self.user = C.WinDLL("user32")
         self.user.GetAsyncKeyState.argtypes = (C.c_int,)
         self.user.GetAsyncKeyState.restype = C.c_short
+        self.kernel = C.WinDLL("kernel32")
+        self.kernel.OpenProcess.argtypes = (W.DWORD, W.BOOL, W.DWORD)
+        self.kernel.OpenProcess.restype = W.HANDLE
+        self.kernel.QueryFullProcessImageNameW.argtypes = (
+            W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD))
+        self.kernel.CloseHandle.argtypes = (W.HANDLE,)
+        self.kernel.GetSystemPowerStatus.argtypes = (C.POINTER(SystemPowerStatus),)
+        self.foreground_process_id = None
+        self.foreground_process_name = ""
         self.user.GetForegroundWindow.restype = W.HWND
         self.user.GetCursorPos.argtypes = (C.POINTER(W.POINT),)
         self.user.WindowFromPoint.argtypes = (W.POINT,)
@@ -480,9 +501,121 @@ class DesktopClicks:
         self.user.GetAncestor.argtypes = (W.HWND, W.UINT)
         self.user.GetAncestor.restype = W.HWND
         self.user.GetClassNameW.argtypes = (W.HWND, W.LPWSTR, C.c_int)
+        self.user.GetWindowThreadProcessId.argtypes = (W.HWND, C.POINTER(W.DWORD))
+        self.user.IsZoomed.argtypes = self.user.IsIconic.argtypes = self.user.IsWindowVisible.argtypes = (W.HWND,)
+        self.user.MonitorFromWindow.argtypes = (W.HWND, W.DWORD)
+        self.user.MonitorFromWindow.restype = W.HANDLE
+        self.user.GetMonitorInfoW.argtypes = (W.HANDLE, C.POINTER(ForegroundMonitor))
+        self.user.GetWindowRect.argtypes = (W.HWND, C.POINTER(W.RECT))
+        self.user.GetWindowLongW.argtypes = (W.HWND, C.c_int)
+        self.enum_windows_callback = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+        self.user.EnumWindows.argtypes = (self.enum_windows_callback, W.LPARAM)
+        self.dwm = C.WinDLL("dwmapi")
+        self.dwm.DwmGetWindowAttribute.argtypes = (W.HWND, W.DWORD, C.c_void_p, W.DWORD)
         self.timer = QTimer(desk)
         self.timer.timeout.connect(self.poll)
         self.timer.start(20)
+
+    def battery_saver_active(self):
+        status = SystemPowerStatus()
+        return bool(self.kernel.GetSystemPowerStatus(C.byref(status)) and status.system_status_flag == 1)
+
+    def shell_surface(self, pid, window_class):
+        if pid != self.foreground_process_id:
+            self.foreground_process_id = pid
+            self.foreground_process_name = ""
+            process = self.kernel.OpenProcess(0x1000, False, pid)
+            if process:
+                try:
+                    path = C.create_unicode_buffer(32768)
+                    length = W.DWORD(len(path))
+                    if self.kernel.QueryFullProcessImageNameW(process, 0, path, C.byref(length)):
+                        self.foreground_process_name = Path(path.value).name.casefold()
+                finally:
+                    self.kernel.CloseHandle(process)
+        if self.foreground_process_name in {"startmenuexperiencehost.exe", "searchhost.exe", "searchui.exe", "searchapp.exe"}:
+            return True
+        return window_class in {"multitaskingviewframe", "taskviewframe"} or (
+            self.foreground_process_name in {"explorer.exe", "shellexperiencehost.exe", "shellhost.exe"}
+            and window_class in {"windows.ui.core.corewindow", "xamlexplorerhostislandwindow",
+                                 "foregroundstaging", "windows.ui.composition.desktopwindowcontentbridge"}
+        )
+
+    def foreground_kind(self):
+        u = self.user
+        hwnd = u.GetForegroundWindow()
+        if not hwnd:
+            return None
+        name = C.create_unicode_buffer(128)
+        u.GetClassNameW(hwnd, name, len(name))
+        u.GetShellWindow.restype = W.HWND
+        u.GetDesktopWindow.restype = W.HWND
+        if name.value in self.DESKTOP_CLASSES or hwnd in (u.GetShellWindow(), u.GetDesktopWindow()):
+            return "desktop"
+        if not self.desk.attached and hwnd == int(self.desk.winId()):
+            return "desktop"
+        if name.value in {"", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "#32768", "tooltips_class32"}:
+            return None
+        pid = W.DWORD()
+        u.GetWindowThreadProcessId(hwnd, C.byref(pid))
+        if not pid.value or pid.value == os.getpid():
+            return None
+        if self.shell_surface(pid.value, name.value.casefold()):
+            return "shell"
+        if u.IsIconic(hwnd) or not u.IsWindowVisible(hwnd):
+            return None
+        monitor = u.MonitorFromWindow(hwnd, 2)
+        if self.is_maximized(hwnd, monitor) or self.has_maximized_window(monitor):
+            return "maximized"
+        return "window"
+
+    def is_maximized(self, hwnd, monitor):
+        if self.user.IsZoomed(hwnd):
+            return True
+        # Borderless fullscreen windows need not have WS_MAXIMIZE.
+        rect, info = W.RECT(), ForegroundMonitor()
+        info.size = C.sizeof(info)
+        if not (monitor and self.user.GetWindowRect(hwnd, C.byref(rect))
+                and self.user.GetMonitorInfoW(monitor, C.byref(info))):
+            return False
+        bounds = info.screen
+        return (rect.left <= bounds.left and rect.top <= bounds.top
+                and rect.right >= bounds.right and rect.bottom >= bounds.bottom)
+
+    def has_maximized_window(self, monitor):
+        if not monitor:
+            return False
+        u = self.user
+        found = False
+
+        @self.enum_windows_callback
+        def visit(hwnd, _):
+            nonlocal found
+            if (not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd)
+                    or u.GetWindowLongW(hwnd, -20) & (0x80 | 0x08000000)
+                    or u.MonitorFromWindow(hwnd, 2) != monitor):
+                return True
+            pid = W.DWORD()
+            u.GetWindowThreadProcessId(hwnd, C.byref(pid))
+            if not pid.value or pid.value == os.getpid():
+                return True
+            name = C.create_unicode_buffer(128)
+            u.GetClassNameW(hwnd, name, len(name))
+            if name.value in self.DESKTOP_CLASSES or name.value in {
+                "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "#32768", "tooltips_class32",
+            }:
+                return True
+            if not self.is_maximized(hwnd, monitor):
+                return True
+            # DWM cloaks windows on other virtual desktops.
+            cloaked = W.DWORD()
+            if self.dwm.DwmGetWindowAttribute(hwnd, 14, C.byref(cloaked), C.sizeof(cloaked)) == 0 and cloaked.value:
+                return True
+            found = True
+            return False
+
+        u.EnumWindows(visit, 0)
+        return found
 
     def accepts_pointer(self):
         if QApplication.activeModalWidget():
@@ -690,6 +823,7 @@ class SecondDesktop(QWidget):
 
 
 class Desk(QWidget):
+    make_menu_button = staticmethod(menu_button)
     default_wallpaper = find_default_background()
     character_assets = CHARACTERS
     builtin_models = MODELS
@@ -700,6 +834,8 @@ class Desk(QWidget):
     def __init__(self, preview):
         super().__init__()
         self.second = None
+        self.foreground_kind = "desktop"
+        self.person_mode = "show"
         self.edit_secondary = False
         self.desktop_screen = QApplication.primaryScreen()
         self.screen_area = self.desktop_screen.geometry()
@@ -821,6 +957,12 @@ class Desk(QWidget):
         self.startup_action = tray_menu.addAction("开机自启动")
         self.startup_action.setCheckable(True)
         self.startup_action.triggered.connect(self.toggle_startup)
+        # Refresh entries created before launch-at-login could be distinguished.
+        try:
+            if startup_enabled():
+                set_startup(True)
+        except OSError as error:
+            diagnostics.failed("自启动配置更新失败", error)
         tray_menu.aboutToShow.connect(self.refresh_startup_action)
         self.refresh_startup_action()
         tray_menu.addAction("退出", QApplication.instance().quit)
@@ -855,6 +997,10 @@ class Desk(QWidget):
         for screen in app.screens():
             self.watch_screen(screen)
         self.click_input = DesktopClicks(self)
+        self.mode_timer = QTimer(self)
+        self.mode_timer.timeout.connect(self.check_person_mode)
+        self.mode_timer.start(200)
+        self.check_person_mode()
         if self.attached:
             self.menu_layer_timer = QTimer(self)
             self.menu_layer_timer.timeout.connect(self.sync_menu_layer)
@@ -866,6 +1012,8 @@ class Desk(QWidget):
         self.audio_follow.changed.connect(self.save_audio_settings)
         self.stage.loadFinished.connect(self.audio_follow.send)
         QApplication.instance().aboutToQuit.connect(self.audio_follow.close)
+        from desk_plugins import Plugins
+        self.plugins = Plugins(self, bar)
         self.audio_follow.start()
         self.preload_voices(self.state.get('character', 'marsha'))
         self.preload_interactions()
@@ -1094,6 +1242,43 @@ class Desk(QWidget):
             layouts.setdefault(str(Path(selected).resolve()), legacy)
         return layouts.get(str(path.resolve()), {})
 
+    def check_person_mode(self):
+        rules = self.state.get("person_modes", {})
+        if not isinstance(rules, dict):
+            rules = {}
+        foreground = self.click_input.foreground_kind()
+        if foreground and foreground != "shell":
+            self.foreground_kind = foreground
+        self.person_shell_open = foreground == "shell"
+        self.person_battery_saver = self.click_input.battery_saver_active()
+        preview = getattr(self, "person_rule_preview", None)
+        kind = preview or self.foreground_kind
+        if not preview and self.person_battery_saver:
+            kind = "battery_saver"
+        elif not preview and kind == "desktop" and self.person_shell_open:
+            kind = "window"
+        mode = rules.get(kind, "freeze" if kind == "battery_saver" else "show")
+        if mode not in ("freeze", "hide"):
+            mode = "show"
+        if mode == self.person_mode:
+            return
+        self.person_mode = mode
+        script = "window.setPersonMode?.(" + json.dumps(mode) + ")"
+        for window in (self, self.second):
+            if window:
+                window.stage.page().runJavaScript(script)
+                overlay = getattr(window, "character_overlay", None)
+                if overlay:
+                    overlay.view.page().runJavaScript(script)
+
+    def set_person_rule(self, kind, mode):
+        if not isinstance(self.state.get("person_modes"), dict):
+            self.state["person_modes"] = {}
+        self.state["person_modes"][kind] = mode
+        self.person_rule_preview = kind
+        self.check_person_mode()
+        self.save_scene()
+
     def display_option(self, key, value):
         diagnostics.event("显示设置变更", f"{key}={value}")
         self.state[key] = value
@@ -1131,6 +1316,7 @@ class Desk(QWidget):
             "wallpaperLayout": self.wallpaper_layout("", background),
             "bottomInset": bottom_inset,
             "characterHidden": bool(self.state.get("character_hidden")),
+            "personMode": self.person_mode,
         }
         stem = self.current_stem()
         if stem and not scene["characterHidden"]:
@@ -1202,6 +1388,8 @@ class Desk(QWidget):
         submit(warm, warmed)
 
     def interact_at(self, x, y, target=None):
+        if self.person_mode != "show":
+            return
         window = self.second if target is not None else self
         view = character_view(window)
         def clicked(raw):
@@ -1215,6 +1403,7 @@ class Desk(QWidget):
             if not request or not stem or not slug:
                 return
 
+            self.plugins.clicked()
             action = None
             line = None
             if not request["spine"]:
@@ -1364,6 +1553,9 @@ class Desk(QWidget):
 
     @Slot(bool, float)
     def send_audio_level(self, active, level):
+        if self.person_mode != "show":
+            self.last_audio_mouth = None
+            return
         stem = self.current_stem()
         choice = self.audio_follow.config["mouths"].get(stem, "")
         mouth = mouth_options(stem, str(CHARACTERS)).get(choice, ("", {}))[1]
@@ -1437,7 +1629,11 @@ class Desk(QWidget):
 
     def open_audio_settings(self):
         dialog = AudioSettings(self, self.audio_follow)
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            self.person_rule_preview = None
+            self.check_person_mode()
         dialog.refresh_timer.stop()
         dialog.screen_timer.stop()
         if not self.audio_follow.config["enabled"]:

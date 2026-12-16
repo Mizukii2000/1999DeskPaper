@@ -515,7 +515,7 @@ class RuntimeDiagnostics(PanelDialog):
             if self.model_expected and not self.model_missing:
                 frames = result["frames"]
                 duration = result["elapsedMs"]
-                qualifier = "" if frames else "（警告：采样期间没有模型帧回调）"
+                qualifier = "（按显示规则暂停）" if result.get("paused") else "" if frames else "（警告：采样期间没有模型帧回调）"
                 self.lines.append(f"模型更新：{duration} ms 内 {frames} 次{qualifier}")
         self.lines.append("【语音与试听】")
         self.lines.append(f"{self.voice_label}：{'；'.join(voice_status)}")
@@ -530,6 +530,9 @@ class RuntimeDiagnostics(PanelDialog):
         self.lines.extend(result.get("diagnostics") or ["未收到扩展数据，请检查 stage.html 版本和页面加载状态"])
         self.lines.append("【页面与互动事件】")
         self.lines.extend(result.get("events") or ["未记录到相关事件"])
+        self.lines.append("【人物显示规则】")
+        self.lines.append(f"前台状态 {self.desk.foreground_kind} | 系统界面打开 {self.desk.person_shell_open} | 节电 {self.desk.person_battery_saver} | 当前策略 {self.desk.person_mode} | 规则 {self.desk.state.get('person_modes', {})}")
+        self.lines.extend(self.desk.plugins.report())
         self.lines.append("【本次启动操作统计】")
         self.lines.extend([f"{name} × {count}" for name, count in diagnostics.counts.items()] or ["尚无操作"])
         self.lines.append("【最近 60 条操作记录】")
@@ -643,22 +646,105 @@ class WallpaperPreview(QWidget):
         return dict(zoom=self.zoom, x=self.x_ratio, y=self.y_ratio)
 
 
+def settings_tab(title):
+    tab = QPushButton(title)
+    tab.setCheckable(True)
+    tab.setAutoDefault(False)
+    tab.setCursor(Qt.CursorShape.PointingHandCursor)
+    tab.setMinimumWidth(100)
+    tab.setStyleSheet("""
+                QPushButton { font-size:15px; font-weight:500; color:#f4ead9;
+                    background:#1d1d1c; border:0; border-radius:0;
+                    border-bottom:2px solid transparent; padding:7px 16px; }
+                QPushButton:checked { border-bottom:2px solid #df6931; }
+                QPushButton:hover { background:#302a24; }
+            """)
+    return tab
+
+
 class WallpaperEditor:
     def __init__(self, desk):
         self.desk = desk
 
-    def adjust_wallpaper(self, index, size):
+    def adjust_wallpaper(self, index=0, size=None):
+        from PySide6.QtWidgets import QButtonGroup, QStackedWidget
+        primary = QApplication.primaryScreen()
+        if primary is None:
+            return
+        screens = [primary] + [screen for screen in QApplication.screens() if screen != primary]
+        dialog = PanelDialog(self.desk, "壁纸布局")
+        pages = QStackedWidget()
+        tabs = QButtonGroup(dialog)
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(0)
+        edits = {}
+        for screen_index, screen in enumerate(screens[:2]):
+            label = "副屏" if screen_index else "主屏"
+            tab = settings_tab(label)
+            tabs.addButton(tab, screen_index)
+            tab_row.addWidget(tab)
+            dimensions = size if screen_index == index and size is not None else screen.geometry().size()
+            page, edit = self.wallpaper_page(screen_index, dimensions)
+            pages.addWidget(page)
+            if edit:
+                edits[screen_index] = edit
+        tab_row.addStretch()
+        dialog.body.addLayout(tab_row)
+        dialog.body.addWidget(pages)
+        selected = min(index, pages.count() - 1)
+        tabs.button(selected).setChecked(True)
+        pages.setCurrentIndex(selected)
+        actions = QHBoxLayout()
+        reset = QPushButton("恢复默认")
+        cancel = QPushButton("取消")
+        save = QPushButton("保存")
+
+        def select_page(screen_index):
+            pages.setCurrentIndex(screen_index)
+            reset.setEnabled(screen_index in edits)
+
+        def reset_current():
+            edit = edits.get(pages.currentIndex())
+            if edit:
+                edit[3]()
+
+        tabs.idClicked.connect(select_page)
+        select_page(selected)
+        reset.clicked.connect(reset_current)
+        cancel.clicked.connect(dialog.reject)
+        save.clicked.connect(dialog.accept)
+        save.setEnabled(bool(edits))
+        for button in (reset, cancel, save):
+            actions.addWidget(button)
+        dialog.body.addLayout(actions)
+        if dialog.exec() == dialog.DialogCode.Accepted:
+            for prefix, path, preview, _, original in edits.values():
+                values = preview.values()
+                if values != original:
+                    self.desk.state[prefix + "wallpaper_layouts"][str(path.resolve())] = values
+                    diagnostics.event("保存壁纸布局", f"{'副屏' if prefix else '主屏'} {values}")
+            self.desk.save_scene()
+        else:
+            self.desk.update_stage()
+        dialog.deleteLater()
+
+    def wallpaper_page(self, index, size):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
         prefix = "second_" if index else ""
+        if not self.desk.state.get(prefix + "show_wallpaper", True):
+            layout.addWidget(QLabel("请先在设置中开启该屏的显示壁纸开关"))
+            return page, None
         path = Path(self.desk.state.get(prefix + "wallpaper") or self.desk.default_wallpaper)
         if not path.is_file():
             path = self.desk.default_wallpaper
         image = QPixmap(str(path))
         if image.isNull():
-            QMessageBox.warning(self, "调整布局", "无法读取壁纸，请重新选择图片。")
-            return
-        label = "副屏" if index else "主屏"
-        dialog = PanelDialog(self.desk, label + "壁纸布局")
+            layout.addWidget(QLabel("无法读取壁纸，请重新选择图片。"))
+            return page, None
         preview = WallpaperPreview(image, size, self.desk.wallpaper_layout(prefix, path))
+        original = preview.values()
         row = QHBoxLayout()
         row.addWidget(preview, 0, Qt.AlignmentFlag.AlignCenter)
         rail = QWidget()
@@ -696,8 +782,8 @@ class WallpaperEditor:
             if delta > 0:
                 column.addWidget(zoom, 1, Qt.AlignmentFlag.AlignHCenter)
         row.addWidget(rail, 0, Qt.AlignmentFlag.AlignVCenter)
-        dialog.body.addLayout(row)
-        dialog.body.addWidget(QLabel("滚轮缩放 · 按住左键拖动壁纸"))
+        layout.addLayout(row)
+        layout.addWidget(QLabel("滚轮缩放 · 按住左键拖动壁纸"))
 
         def refresh():
             preview.zoom = zoom.value()
@@ -714,20 +800,7 @@ class WallpaperEditor:
 
         zoom.valueChanged.connect(refresh)
         preview.changed.connect(refresh)
-        actions = QHBoxLayout()
-        for title, callback in (("恢复默认", reset), ("取消", dialog.reject), ("保存", dialog.accept)):
-            button = QPushButton(title)
-            button.clicked.connect(callback)
-            actions.addWidget(button)
-        dialog.body.addLayout(actions)
-        refresh()
-        if dialog.exec() == dialog.DialogCode.Accepted:
-            diagnostics.event("保存壁纸布局", f"{label} {preview.values()}")
-            self.desk.state[prefix + "wallpaper_layouts"][str(path.resolve())] = preview.values()
-            self.desk.save_scene()
-        else:
-            self.desk.update_stage()
-        dialog.deleteLater()
+        return page, (prefix, path, preview, reset, original)
 
 
 class AudioSettings(PanelDialog):
@@ -743,19 +816,8 @@ class AudioSettings(PanelDialog):
         top_row.setSpacing(0)
         self.tabs = QButtonGroup(self)
         self.tabs.setExclusive(True)
-        for index, title in enumerate(("显示与布局", "其他")):
-            tab = QPushButton(title)
-            tab.setCheckable(True)
-            tab.setAutoDefault(False)
-            tab.setCursor(Qt.CursorShape.PointingHandCursor)
-            tab.setMinimumWidth(100)
-            tab.setStyleSheet("""
-                QPushButton { font-size:15px; font-weight:500; color:#f4ead9;
-                    background:#1d1d1c; border:0; border-radius:0;
-                    border-bottom:2px solid transparent; padding:7px 16px; }
-                QPushButton:checked { border-bottom:2px solid #df6931; }
-                QPushButton:hover { background:#302a24; }
-            """)
+        for index, title in enumerate(("显示与布局", "控制", "其他", "插件")):
+            tab = settings_tab(title)
             self.tabs.addButton(tab, index)
             top_row.addWidget(tab)
         self.tabs.button(0).setChecked(True)
@@ -768,6 +830,29 @@ class AudioSettings(PanelDialog):
         self.screen_rows = QVBoxLayout(self.display_page)
         self.screen_rows.setContentsMargins(0, 0, 0, 0)
         self.body.addWidget(self.display_page)
+        self.display_divider = QWidget()
+        self.display_divider.setFixedHeight(1)
+        self.display_divider.setStyleSheet("background-color: rgba(239, 218, 191, 46); border: none;")
+        self.body.addWidget(self.display_divider)
+        self.rules_page = QWidget()
+        rules_layout = QFormLayout(self.rules_page)
+        rules_layout.setContentsMargins(0, 8, 0, 4)
+        rules_layout.setHorizontalSpacing(32)
+        rules_layout.setVerticalSpacing(9)
+        rules = desk.state.get("person_modes", {})
+        for key, label in (("desktop", "在桌面时"), ("window", "打开任何窗口时"),
+                           ("maximized", "窗口最大化时"), ("battery_saver", "开启节电模式时")):
+            combo = PanelCombo()
+            combo.setAccessibleName(label)
+            for value, text in (("show", "显示人物"), ("freeze", "静止人物"), ("hide", "隐藏人物")):
+                combo.addItem(text, value)
+            default = "freeze" if key == "battery_saver" else "show"
+            selected = rules.get(key, default) if isinstance(rules, dict) else default
+            combo.setCurrentIndex(max(0, combo.findData(selected)))
+            combo.currentIndexChanged.connect(
+                lambda _, k=key, c=combo: desk.set_person_rule(k, c.currentData()))
+            rules_layout.addRow(label, combo)
+        self.body.addWidget(self.rules_page)
         self.desk = desk
         self.screen_signature = None
         self.fit_timer = QTimer(self)
@@ -776,12 +861,27 @@ class AudioSettings(PanelDialog):
         self.screen_timer = QTimer(self)
         self.screen_timer.timeout.connect(self.refresh_screens)
         self.screen_timer.start(750)
+        self.control_page = QWidget()
+        control = QVBoxLayout(self.control_page)
+        control.setContentsMargins(0, 4, 0, 4)
+        self.startup_switch = SettingSwitch("", self.control_page, "开机自启动")
+        desk.refresh_startup_action()
+        self.startup_switch.setChecked(desk.startup_action.isChecked())
+        desk.startup_action.toggled.connect(self.startup_switch.setChecked)
+        self.startup_switch.clicked.connect(self.set_startup_enabled)
+        control.addWidget(self.startup_switch, 0, Qt.AlignmentFlag.AlignLeft)
+        self.body.addWidget(self.control_page)
+        self.control_page.hide()
         self.other_page = QWidget()
         other = QVBoxLayout(self.other_page)
         other.setContentsMargins(0, 4, 0, 4)
         other.addWidget(self.enabled, 0, Qt.AlignmentFlag.AlignLeft)
         self.body.addWidget(self.other_page)
         self.other_page.hide()
+        from desk_plugins import PluginPanel
+        self.plugin_page = PluginPanel(desk.plugins)
+        self.body.addWidget(self.plugin_page)
+        self.plugin_page.hide()
         self.tabs.idClicked.connect(self.select_tab)
         self.audio_box = QWidget()
         stack = QVBoxLayout(self.audio_box)
@@ -852,9 +952,23 @@ class AudioSettings(PanelDialog):
         self.refresh_screens()
         self.show_audio(self.enabled.isChecked())
 
+    def set_startup_enabled(self, enabled):
+        self.desk.toggle_startup(enabled)
+        self.startup_switch.setChecked(self.desk.startup_action.isChecked())
+
     def select_tab(self, index):
         self.display_page.setVisible(index == 0)
-        self.other_page.setVisible(index == 1)
+        self.display_divider.setVisible(index == 0)
+        self.rules_page.setVisible(index == 0)
+        if index != 0:
+            self.desk.person_rule_preview = None
+            self.desk.check_person_mode()
+        self.control_page.setVisible(index == 1)
+        if index == 1:
+            self.desk.refresh_startup_action()
+            self.startup_switch.setChecked(self.desk.startup_action.isChecked())
+        self.other_page.setVisible(index == 2)
+        self.plugin_page.setVisible(index == 3)
         self.show_audio(self.enabled.isChecked())
 
     def refresh_screens(self):
@@ -914,7 +1028,7 @@ class AudioSettings(PanelDialog):
 
     def show_audio(self, enabled):
         self.audio_box.setVisible(enabled)
-        if enabled and self.tabs.checkedId() == 1:
+        if enabled and self.tabs.checkedId() == 2:
             self.reload()
             self.refresh_timer.start(1500)
         else:

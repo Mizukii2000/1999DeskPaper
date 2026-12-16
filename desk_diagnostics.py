@@ -7,22 +7,24 @@ from PySide6.QtCore import QUrl, qVersion
 from PySide6.QtGui import QGuiApplication, QImageReader
 from PySide6.QtWebEngineCore import QWebEngineSettings
 
-VERSION = "v1.2.1"
+VERSION = "v1.3.0"
 ROOT = Path(__file__).resolve().parent
 
 
 def build_id():
     digest = hashlib.sha256()
-    for name in sorted([*ROOT.glob("*.py"), ROOT/"stage.html", ROOT/"portrait.js", ROOT/"launch.bat"]):
+    bundled = [ROOT / name for name in EXPECTED if name.startswith("plugins/")]
+    files = [*ROOT.glob("*.py"), ROOT / "stage.html", ROOT / "portrait.js", ROOT / "launch.bat", *bundled]
+    for name in sorted(files):
         try:
-            digest.update(name.name.encode())
+            digest.update(name.relative_to(ROOT).as_posix().encode())
             digest.update(name.read_bytes().replace(b"\r\n", b"\n"))
         except OSError:
             return "文件读取失败"
     return digest.hexdigest()[:12]
 
 BASE = ROOT / 'assets/characters/l2d'
-EXPECTED = {'audio_settings.py': '6d58193efd468fb83cd05324d8fbb34d208ea8d4f2a04420fa7c6c2705ea1fd5', 'desk.py': 'e44057083a09ed800c74ab52bd41a5b109fee330d2d6a50b7d5728977237223d', 'portrait.js': '30f2e18a5f9d7a483cd447102d5d859de56085823039e2203e48bc8092b080a1', 'stage.html': 'd15691b05cb2ae035f44e6b823586ff99942aef979a6b53b16a39449ff4afef9', 'assets/characters/l2d/cubism/core.js': '25ae938cb4fe282ce189b357bcc97e603d1e1f7ec78bf04150d401c23cdc792f', 'assets/characters/l2d/cubism/pixi.js': '403f2f2ee8145fa17f60c5c89403056efe2680e5096ec2762036486914ed19c5', 'assets/characters/l2d/cubism/display.js': 'af1267e6d52759b245766c578d905bfa025b532d5c3cc727c370957c4409e21b', 'assets/characters/l2d/spine-player.js': 'b0aa6b7c1abbb82844ce3485c6362acc0e1b6eed815ec05825e83cb183b4cb28', 'library.py': '7d5e8b1e5547b9950613ab7dd8b2926a40667ed08e2b7092d416fdcebe175b42', 'uttu.py': '4b43a80bf4bfbfa2303e411f137fa4ef3112bc3ef2ccd81c8d33a2ed675160c6'}
+EXPECTED = {'desk_plugins.py': 'efa9433081227198ed1494954a613e11dfa2cb0b7ee6586591aa3d1b167904ba', 'audio_settings.py': 'aa6a2d0237c9498f46f29630c0f79d4cc6f38243ad0a28d1e403b705f6de030a', 'desk.py': '265c58fcf4719a204c279065eba5379a7f40528308678e90f5c697885c4be280', 'portrait.js': '30f2e18a5f9d7a483cd447102d5d859de56085823039e2203e48bc8092b080a1', 'stage.html': 'd9db6aebbc3ff7b4b9e95f721a71ee3ad33bb9f1ebbda9c21099012407c87720', 'assets/characters/l2d/cubism/core.js': '25ae938cb4fe282ce189b357bcc97e603d1e1f7ec78bf04150d401c23cdc792f', 'assets/characters/l2d/cubism/pixi.js': '403f2f2ee8145fa17f60c5c89403056efe2680e5096ec2762036486914ed19c5', 'assets/characters/l2d/cubism/display.js': 'af1267e6d52759b245766c578d905bfa025b532d5c3cc727c370957c4409e21b', 'assets/characters/l2d/spine-player.js': 'b0aa6b7c1abbb82844ce3485c6362acc0e1b6eed815ec05825e83cb183b4cb28', 'library.py': '9cb90baae7b2a84a309800434023b2ea25c9e7a2c0234deb90807ca0e24bd90b', 'uttu.py': '4b43a80bf4bfbfa2303e411f137fa4ef3112bc3ef2ccd81c8d33a2ed675160c6', 'plugins/deskpaper-music/code/audio_loop.py': 'b87403abf799491bcfb0c2d0333db1a001087f3a65290e2064d9eec6900bf86d', 'plugins/deskpaper-music/code/audio_pack.py': '589412316f51a32700f33145d63eccfe9a6ce42433a436d4ea0b0cf43dca92f1', 'plugins/deskpaper-music/code/catalog.py': 'a547b3dd19023e7f7671911e9fb2ab50ad429649cb3797f6aca2d2cedd99691b', 'plugins/deskpaper-music/code/ost_catalog.json': '5b659e92e188954eb179b3f5fcfdf807bf24dbab5980253e1fcf53daaab46f5a', 'plugins/deskpaper-music/code/ost_local_mapping.json': 'dd4c2cc687784a49f58091714f36d03ee3d3a2300949c218f7cd558de5b6bad0', 'plugins/deskpaper-music/code/player.py': 'c7b5f7828358ec128bdb11bfd355ce338fe1132e1501fa4551823b12703dc562', 'plugins/deskpaper-music/code/__init__.py': 'acb43f27b08ed48f904717330c4d7b1a52906debf93234cea469a38483c90ae4'}
 
 def check_file(path, digest=None):
     try:
@@ -215,7 +217,9 @@ def display_report(desk, samples):
                 elapsed = current["time"] - pair[0]["time"]
                 frames = current["frames"] - pair[0]["frames"]
                 add(f"模型帧采样 {frames} 次 / {elapsed} ms")
-                if expected and frames <= 0 and elapsed > 0:
+                if current.get("paused"):
+                    add("人物按显示规则暂停：" + current["mode"])
+                elif expected and frames <= 0 and elapsed > 0:
                     add("警告：目标层未更新模型帧")
             else:
                 add("首次采样缺失，帧率未验证")
@@ -248,6 +252,8 @@ def collect(desk,scene,stem,sample):
             add(name+' '+str(page.settings().testAttribute(getattr(QWebEngineSettings.WebAttribute,name))))
     def files():
         for name,digest in EXPECTED.items():
+            if name.startswith("plugins/") and not (ROOT / Path(name).parents[1] / "record.json").is_file():
+                continue
             add(name+' | '+check_file(ROOT/name,digest))
     def assets():
         for k,v in getattr(desk,'wallpaper_diagnostic',{}).items():

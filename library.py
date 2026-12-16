@@ -432,22 +432,7 @@ class ResourceLibrary(PanelDialog):
 
     def edit_layout(self):
         from audio_settings import WallpaperEditor
-        primary = QApplication.primaryScreen()
-        screens = [primary] + [screen for screen in QApplication.screens() if screen != primary]
-        index = 0
-        if len(screens) > 1:
-            menu = QMenu(self)
-            actions = [menu.addAction(name) for name in ("主屏", "副屏")]
-            button = self.sender()
-            selected = menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
-            menu.deleteLater()
-            if not selected:
-                return
-            index = actions.index(selected)
-        if not self.desk.state.get("second_show_wallpaper" if index else "show_wallpaper", True):
-            self.status.setText("请先在设置中开启该屏的显示壁纸开关")
-            return
-        WallpaperEditor(self.desk).adjust_wallpaper(index, screens[index].geometry().size())
+        WallpaperEditor(self.desk).adjust_wallpaper()
 
     def load_catalog(self):
         def loaded(data):

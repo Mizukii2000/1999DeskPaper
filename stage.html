@@ -109,7 +109,7 @@ function actualGL(){
         const gl=diag.url?.endsWith('.skel')?spineScene?.player?.context?.gl:renderer?.renderer?.gl;
         if(!gl) return '未取得（下方为独立探测）';
         const ext=gl.getExtension('WEBGL_debug_renderer_info');
-        return gl.getParameter(gl.VERSION)+' | '+gl.getParameter(ext?ext.UNMASKED_RENDERER_WEBGL:gl.RENDERER)+' | 最大纹理 '+gl.getParameter(gl.MAX_TEXTURE_SIZE)+' | 丢失 '+gl.isContextLost();
+        return gl.getParameter(gl.VERSION)+' | '+gl.getParameter(ext?ext.UNMASKED_RENDERER_WEBGL:gl.RENDERER)+' | 最大纹理 '+gl.getParameter(gl.MAX_TEXTURE_SIZE)+' | 丢失 '+gl.isContextLost()+' | 保留帧缓冲 '+gl.getContextAttributes()?.preserveDrawingBuffer+' | PIXI 尺寸调整 '+canvasResizes;
     }catch(e){return safeText(e);}
 }
 function details(p){
@@ -177,6 +177,7 @@ let webglLost = false;
 let runtimeProbe;
 const runtimeEvents = [];
 let modelFrameCount = 0;
+let canvasResizes = 0, lastCanvasWidth = 0, lastCanvasHeight = 0;
 
 function recordModelFrame() {
     modelFrameCount += 1;
@@ -278,11 +279,11 @@ window.inspectLayer = function (expected) {
     const canvas = spineScene?.player?.canvas || (renderer?.view.isConnected ? renderer.view : null);
     const transparent = node => getComputedStyle(node).backgroundColor === 'rgba(0, 0, 0, 0)';
     return JSON.stringify({
-        time: Math.round(performance.now()), frames: modelFrameCount,
+        time: Math.round(performance.now()), frames: modelFrameCount, paused: personMode !== "show", mode: personMode,
         viewport: innerWidth + '×' + innerHeight + ' @' + devicePixelRatio,
         image: image.hidden ? '无图片层' : image.naturalWidth + '×' + image.naturalHeight,
         decoded: image.complete && image.naturalWidth > 0,
-        matches: wallpaper.src === expected, off: wallpaper.hidden,
+        matches: !expected ? !wallpaper.getAttribute("src") : wallpaper.src === new URL(expected, document.baseURI).href, off: wallpaper.hidden,
         layout: wallpaper.style.width + ' / ' + wallpaper.style.objectPosition,
         rect: [rect.x,rect.y,rect.width,rect.height].map(Math.round).join(','),
         cover: rect.left <= 1 && rect.top <= 1 && rect.right >= innerWidth-1 && rect.bottom >= innerHeight-1,
@@ -303,7 +304,7 @@ window.runtimeCheck = function () {
         token: runtimeProbe.token,
         voice: runtimeProbe.voice,
         elapsedMs: Math.round(performance.now() - runtimeProbe.started),
-        frames: modelFrameCount - runtimeProbe.firstFrame,
+        frames: modelFrameCount - runtimeProbe.firstFrame, paused: personMode !== "show",
         audioState: audioContext?.state || '未初始化',
         wallpaper: image,
         model: webglLost ? '异常：WebGL 上下文丢失' : modelHealth,
@@ -313,13 +314,27 @@ window.runtimeCheck = function () {
 };
 
 function frameModel() {
-    if (spineScene) frameSpine(spineScene);
+    if (spineScene) {
+        frameSpine(spineScene);
+        if (personMode !== 'show') spineScene.player.drawFrame(false);
+    }
     if (!current) {
         positionBubble();
         return;
     }
-    renderer.renderer.resolution = window.devicePixelRatio || 1;
-    renderer.renderer.resize(character.clientWidth, character.clientHeight);
+    // Resetting a canvas clears its backing store, even at the same size.
+    const surface = renderer.renderer;
+    const dpr = window.devicePixelRatio || 1;
+    const w = character.clientWidth, h = character.clientHeight;
+    if (!w || !h) return;
+    const densityChanged = surface.resolution !== dpr;
+    if (densityChanged) surface.resolution = dpr;
+    if (densityChanged || lastCanvasWidth !== w || lastCanvasHeight !== h) {
+        surface.resize(w, h);
+        lastCanvasWidth = w;
+        lastCanvasHeight = h;
+        canvasResizes++;
+    }
     const { width, height } = renderer.screen;
     const bounds = current.getLocalBounds();
     const scale = (anchors ? height * 0.042 / anchors.faceUnit
@@ -331,6 +346,7 @@ function frameModel() {
     current.position.set(width * (0.5 + framing.x) - x * scale,
                          height * (targetY + framing.y) - y * scale - bottomInset);
     positionBubble();
+    if (renderer.view.isConnected) renderer.render();
 }
 window.addEventListener('resize', frameModel);
 
@@ -519,6 +535,7 @@ function playSpine(url) {
                 atlasUrl: url.replace(/\.skel$/, '.atlas'),
                 alpha: true,
                 premultipliedAlpha: false,
+                preserveDrawingBuffer: true,
                 showControls: false,
                 update(instance) {
                     if (spineScene?.player === instance) recordModelFrame();
@@ -930,6 +947,7 @@ function animateSpineMouth(player) {
 }
 
 window.clickCharacter = function (x, y) {
+    if (personMode !== "show") return;
     if (!activeModelUrl || activeModelUrl !== desired || pendingAction || speech) return;
     if (spineScene) {
         if (spineScene.player.animationState.getCurrent(0)?.animation !== spineScene.idle ||
@@ -1008,7 +1026,42 @@ window.setWallpaperLayout = function (layout = {}) {
     });
 };
 
+let personMode = 'show';
+function applyPersonMode() {
+    const paused = personMode !== 'show';
+    character.style.visibility = personMode === 'hide' ? 'hidden' : '';
+    character.style.opacity = personMode === 'hide' ? '0' : '';
+    if (paused) {
+        pendingAction = undefined;
+        endSpeech();
+        desktopVoice.active = false;
+        desktopVoice.level = 0;
+        notice.hidden = true;
+    }
+    if (current) {
+        // The model's shared ticker is independent of the PIXI application ticker.
+        current.autoUpdate = !paused;
+        if (paused) renderer.stop();
+        else renderer.start();
+    }
+    const player = spineScene?.player;
+    if (player) {
+        if (paused && !player.stopRequestAnimationFrame) {
+            player.stopRendering();
+        } else if (!paused && player.stopRequestAnimationFrame) {
+            player.time.update();
+            player.startRendering();
+        }
+    }
+}
+window.setPersonMode = function (mode) {
+    if (mode === personMode) return;
+    personMode = mode;
+    applyPersonMode();
+};
+
 window.setScene = async function (scene) {
+    window.setPersonMode(scene.personMode || "show");
     wallpaper.hidden = Boolean(scene.hideWallpaper || scene.overlayOnly);
     if (scene.overlayOnly) {
         document.documentElement.style.background = document.body.style.background = 'transparent';
@@ -1060,7 +1113,7 @@ window.setScene = async function (scene) {
         spineScene = undefined;
         parkCubism();
         notice.textContent = "暂无角色模型。请在「人物 → UTTU 人物」中下载角色。";
-        notice.hidden = Boolean(scene.characterHidden);
+        notice.hidden = Boolean(scene.characterHidden || personMode === "hide");
         return;
     }
 
@@ -1089,7 +1142,9 @@ window.setScene = async function (scene) {
             removeSpine(spineScene);
             spineScene = prepared;
             activeModelUrl = scene.model;
-            prepared.layer.style.visibility = 'visible';
+            prepared.layer.style.visibility = 'inherit';
+            if (personMode !== 'show') prepared.player.drawFrame(false);
+            applyPersonMode();
             diag.phase='Spine 已加载';
             modelHealth = prepared.idle ? '正常：Spine 造型与待机动画已加载' : '警告：Spine 造型缺少待机动画';
             positionBubble();
@@ -1103,6 +1158,7 @@ window.setScene = async function (scene) {
                 autoStart: false,
                 backgroundAlpha: 0,
                 clearBeforeRender: true,
+                preserveDrawingBuffer: true,
                 antialias: window.devicePixelRatio < 1.5,
                 resolution: window.devicePixelRatio || 1,
                 autoDensity: true
@@ -1147,11 +1203,11 @@ window.setScene = async function (scene) {
         modelHealth = idlePlaying ? '正常：Live2D 造型与待机动画已加载' : '警告：Live2D 造型未能启动待机动画';
         frameModel();
         // Paint before replacing the last good Spine frame.
-        renderer.render();
+        if (!renderer.view.isConnected) renderer.render();
         removeSpine(spineScene);
         spineScene = undefined;
         if (!renderer.view.isConnected) character.append(renderer.view);
-        renderer.start();
+        applyPersonMode();
         markPainted();
     } catch (error) {
         if (request !== requestId) {
