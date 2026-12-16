@@ -1103,7 +1103,7 @@ window.setScene = async function (scene) {
                 autoStart: false,
                 backgroundAlpha: 0,
                 clearBeforeRender: true,
-                antialias: true,
+                antialias: window.devicePixelRatio < 1.5,
                 resolution: window.devicePixelRatio || 1,
                 autoDensity: true
             });
