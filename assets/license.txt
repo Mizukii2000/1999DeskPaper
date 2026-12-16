@@ -3,7 +3,7 @@ GitHub: https://github.com/Mizukii2000/1999DeskPaper
 
 原项目许可与版权声明
 
-重返未来 1999 - 桌面宠物 (Reverse: 1999 Desktop Pet)
+1999DeskPaper
 Copyright (c) 2023-2024 Micropuppy
 GitHub: github.com/MicropuppyGoForward
 
