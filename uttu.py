@@ -264,9 +264,37 @@ def characters(html=None):
     if not match:
         raise ValueError("UTTU 未返回可用的人物目录")
     value = html[match.end() - 1:]
-    value = re.sub(r'("(?:\\.|[^"\\])*")|([,{])([A-Za-z_]\w*):',
-                   lambda m: m[1] or f'{m[2]}"{m[3]}":', value)
-    records, _ = json.JSONDecoder().raw_decode(value)
+    # The directory is a JavaScript literal. Normalize its tokens without executing it.
+    tokens = re.compile(
+        r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60)"""
+        r"""|([,{])(\s*)([A-Za-z_]\w*)(?=\s*:)|!(0|1)\b"""
+    )
+
+    def as_json(match):
+        quoted, delimiter, space, key, boolean = match.groups()
+        if quoted:
+            if quoted.startswith('"'):
+                return quoted
+
+            def escape(part):
+                token = part[0]
+                if token == '"':
+                    return r'\"'
+                if token == "\\" + quoted[0]:
+                    return quoted[0]
+                return token
+
+            return '"' + re.sub(r'\\.|"', escape, quoted[1:-1]) + '"'
+        if key:
+            return f'{delimiter}{space}"{key}"'
+        return "true" if boolean == "0" else "false"
+
+    try:
+        records, _ = json.JSONDecoder().raw_decode(tokens.sub(as_json, value))
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"UTTU 人物目录格式暂时无法读取（第 {error.lineno} 行，第 {error.colno} 列）。"
+        ) from error
     result = []
     for record in records:
         name = str(record.get("Name") or "")

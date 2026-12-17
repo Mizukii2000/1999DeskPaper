@@ -7,7 +7,7 @@ from PySide6.QtCore import QUrl, qVersion
 from PySide6.QtGui import QGuiApplication, QImageReader
 from PySide6.QtWebEngineCore import QWebEngineSettings
 
-VERSION = "v1.3.0"
+VERSION = "v1.3.1"
 ROOT = Path(__file__).resolve().parent
 
 
@@ -24,7 +24,7 @@ def build_id():
     return digest.hexdigest()[:12]
 
 BASE = ROOT / 'assets/characters/l2d'
-EXPECTED = {'desk_plugins.py': 'efa9433081227198ed1494954a613e11dfa2cb0b7ee6586591aa3d1b167904ba', 'audio_settings.py': 'aa6a2d0237c9498f46f29630c0f79d4cc6f38243ad0a28d1e403b705f6de030a', 'desk.py': '265c58fcf4719a204c279065eba5379a7f40528308678e90f5c697885c4be280', 'portrait.js': '30f2e18a5f9d7a483cd447102d5d859de56085823039e2203e48bc8092b080a1', 'stage.html': 'd9db6aebbc3ff7b4b9e95f721a71ee3ad33bb9f1ebbda9c21099012407c87720', 'assets/characters/l2d/cubism/core.js': '25ae938cb4fe282ce189b357bcc97e603d1e1f7ec78bf04150d401c23cdc792f', 'assets/characters/l2d/cubism/pixi.js': '403f2f2ee8145fa17f60c5c89403056efe2680e5096ec2762036486914ed19c5', 'assets/characters/l2d/cubism/display.js': 'af1267e6d52759b245766c578d905bfa025b532d5c3cc727c370957c4409e21b', 'assets/characters/l2d/spine-player.js': 'b0aa6b7c1abbb82844ce3485c6362acc0e1b6eed815ec05825e83cb183b4cb28', 'library.py': '9cb90baae7b2a84a309800434023b2ea25c9e7a2c0234deb90807ca0e24bd90b', 'uttu.py': '4b43a80bf4bfbfa2303e411f137fa4ef3112bc3ef2ccd81c8d33a2ed675160c6', 'plugins/deskpaper-music/code/audio_loop.py': 'b87403abf799491bcfb0c2d0333db1a001087f3a65290e2064d9eec6900bf86d', 'plugins/deskpaper-music/code/audio_pack.py': '589412316f51a32700f33145d63eccfe9a6ce42433a436d4ea0b0cf43dca92f1', 'plugins/deskpaper-music/code/catalog.py': 'a547b3dd19023e7f7671911e9fb2ab50ad429649cb3797f6aca2d2cedd99691b', 'plugins/deskpaper-music/code/ost_catalog.json': '5b659e92e188954eb179b3f5fcfdf807bf24dbab5980253e1fcf53daaab46f5a', 'plugins/deskpaper-music/code/ost_local_mapping.json': 'dd4c2cc687784a49f58091714f36d03ee3d3a2300949c218f7cd558de5b6bad0', 'plugins/deskpaper-music/code/player.py': 'c7b5f7828358ec128bdb11bfd355ce338fe1132e1501fa4551823b12703dc562', 'plugins/deskpaper-music/code/__init__.py': 'acb43f27b08ed48f904717330c4d7b1a52906debf93234cea469a38483c90ae4'}
+EXPECTED = {'desk_plugins.py': 'efa9433081227198ed1494954a613e11dfa2cb0b7ee6586591aa3d1b167904ba', 'audio_settings.py': 'd27ef07c4bbf6e6342c1c2eb0dc44ef4344425c6e57e8b2d73d10bae3c793471', 'desk.py': '265c58fcf4719a204c279065eba5379a7f40528308678e90f5c697885c4be280', 'portrait.js': '30f2e18a5f9d7a483cd447102d5d859de56085823039e2203e48bc8092b080a1', 'stage.html': '600023ec1e484c01724b797b1764c9b709db88442a0d7fb0ec136bb4e64cc7ba', 'assets/characters/l2d/cubism/core.js': '25ae938cb4fe282ce189b357bcc97e603d1e1f7ec78bf04150d401c23cdc792f', 'assets/characters/l2d/cubism/pixi.js': '403f2f2ee8145fa17f60c5c89403056efe2680e5096ec2762036486914ed19c5', 'assets/characters/l2d/cubism/display.js': 'af1267e6d52759b245766c578d905bfa025b532d5c3cc727c370957c4409e21b', 'assets/characters/l2d/spine-player.js': 'b0aa6b7c1abbb82844ce3485c6362acc0e1b6eed815ec05825e83cb183b4cb28', 'library.py': '9cb90baae7b2a84a309800434023b2ea25c9e7a2c0234deb90807ca0e24bd90b', 'uttu.py': '3c66e531b7a2f0fd5e3cd22ef613c22f4b940857e0342d9f5c449e473a2d4735', 'plugins/deskpaper-music/code/audio_loop.py': 'b87403abf799491bcfb0c2d0333db1a001087f3a65290e2064d9eec6900bf86d', 'plugins/deskpaper-music/code/audio_pack.py': '589412316f51a32700f33145d63eccfe9a6ce42433a436d4ea0b0cf43dca92f1', 'plugins/deskpaper-music/code/catalog.py': 'a547b3dd19023e7f7671911e9fb2ab50ad429649cb3797f6aca2d2cedd99691b', 'plugins/deskpaper-music/code/ost_catalog.json': '5b659e92e188954eb179b3f5fcfdf807bf24dbab5980253e1fcf53daaab46f5a', 'plugins/deskpaper-music/code/ost_local_mapping.json': 'dd4c2cc687784a49f58091714f36d03ee3d3a2300949c218f7cd558de5b6bad0', 'plugins/deskpaper-music/code/player.py': 'c7b5f7828358ec128bdb11bfd355ce338fe1132e1501fa4551823b12703dc562', 'plugins/deskpaper-music/code/__init__.py': 'acb43f27b08ed48f904717330c4d7b1a52906debf93234cea469a38483c90ae4'}
 
 def check_file(path, digest=None):
     try:
@@ -217,6 +217,17 @@ def display_report(desk, samples):
                 elapsed = current["time"] - pair[0]["time"]
                 frames = current["frames"] - pair[0]["frames"]
                 add(f"模型帧采样 {frames} 次 / {elapsed} ms")
+                previous = pair[0]
+                before, after = previous.get("modelClockMs"), current.get("modelClockMs")
+                if (expected and not current.get("paused") and not previous.get("paused")
+                        and elapsed > 0 and current.get("modelRequest") == previous.get("modelRequest")
+                        and current.get("motion") == previous.get("motion")
+                        and isinstance(before, (int, float)) and isinstance(after, (int, float))
+                        and after >= before):
+                    rate = (after - before) / elapsed
+                    add(f"动画时钟：{rate:.2f}× | 动作：{current.get('motion') or '未识别'}")
+                    if rate > 1.12:
+                        add("警告：动画时钟比实际经过的时间快")
                 if current.get("paused"):
                     add("人物按显示规则暂停：" + current["mode"])
                 elif expected and frames <= 0 and elapsed > 0:

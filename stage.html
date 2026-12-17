@@ -274,12 +274,17 @@ window.stopRuntimeSample = function (token) {
 };
 
 window.inspectLayer = function (expected) {
+    const track = spineScene?.player.animationState.getCurrent(0);
+    const cubismManager = current?.internalModel.motionManager;
+    const modelClockMs = track ? track.trackTime * 1000 : current?.elapsedTime;
+    const motion = track ? track.animation.name : cubismManager?.state.currentGroup;
     const image = wallpaper.hidden ? systemBackground : wallpaper;
     const rect = image.getBoundingClientRect();
     const canvas = spineScene?.player?.canvas || (renderer?.view.isConnected ? renderer.view : null);
     const transparent = node => getComputedStyle(node).backgroundColor === 'rgba(0, 0, 0, 0)';
     return JSON.stringify({
         time: Math.round(performance.now()), frames: modelFrameCount, paused: personMode !== "show", mode: personMode,
+        modelClockMs, motion, modelRequest: requestId,
         viewport: innerWidth + '×' + innerHeight + ' @' + devicePixelRatio,
         image: image.hidden ? '无图片层' : image.naturalWidth + '×' + image.naturalHeight,
         decoded: image.complete && image.naturalWidth > 0,
@@ -1039,8 +1044,6 @@ function applyPersonMode() {
         notice.hidden = true;
     }
     if (current) {
-        // The model's shared ticker is independent of the PIXI application ticker.
-        current.autoUpdate = !paused;
         if (paused) renderer.stop();
         else renderer.start();
     }
@@ -1163,13 +1166,17 @@ window.setScene = async function (scene) {
                 resolution: window.devicePixelRatio || 1,
                 autoDensity: true
             });
+            // Advance Cubism once per render tick. The model's shared ticker stays disabled.
             renderer.ticker.add(() => {
-                if (current) recordModelFrame();
+                if (!current) return;
+                current.update(renderer.ticker.deltaMS);
+                recordModelFrame();
             });
         }
         diag.phase='读取 Cubism 模型';
         model = await PIXI.live2d.Live2DModel.from(scene.model, {
             autoInteract: false,
+            autoUpdate: false,
             motionPreload: 'IDLE'
         });
         if (request !== requestId) {

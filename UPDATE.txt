@@ -1,3 +1,3 @@
-1999DeskPaper v1.3.0
+1999DeskPaper v1.3.1
 
-从托盘退出程序，备份原目录和 %LOCALAPPDATA%\1999Desk。将 1999DeskPaper-v1.3.0-update.zip 解压到原 launch.bat 所在目录，选择替换同名文件，再双击 launch.bat。无需卸载或逐版更新。请勿运行旧版卸载脚本。
+从托盘退出程序，备份原目录和 %LOCALAPPDATA%\1999Desk。将 1999DeskPaper-v1.3.1-update.zip 解压到原 launch.bat 所在目录，选择替换同名文件，再双击 launch.bat。无需卸载或逐版更新。请勿运行旧版卸载脚本。

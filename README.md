@@ -1,10 +1,10 @@
-# 1999DeskPaper v1.3.0
+# 1999DeskPaper v1.3.1
 
 Windows 互动壁纸工具。支持本地壁纸、角色动画、点击语音和跟随所选程序的音量驱动口型。
 
 ## 覆盖更新
 
-从托盘退出程序，备份原目录和 %LOCALAPPDATA%\1999Desk。将 1999DeskPaper-v1.3.0-update.zip 解压到原 launch.bat 所在目录，选择替换同名文件，再双击 launch.bat。无需卸载或逐版更新。请勿运行旧版卸载脚本。
+从托盘退出程序，备份原目录和 %LOCALAPPDATA%\1999Desk。将 1999DeskPaper-v1.3.1-update.zip 解压到原 launch.bat 所在目录，选择替换同名文件，再双击 launch.bat。无需卸载或逐版更新。请勿运行旧版卸载脚本。
 
 ## 安装和启动
 
@@ -42,4 +42,4 @@ Windows 互动壁纸工具。支持本地壁纸、角色动画、点击语音和
 
 ## 插件
 
-从发布页单独下载 `1999DeskPaper-music-plugin.zip`，在「设置 → 插件」导入后打开音乐播放器开关。其他插件也通过同一入口导入并启用。再次导入同一作者、同一 ID 的更高版本可更新。插件保存在项目的 plugins 目录，更新主程序时请保留此目录。如需临时跳过插件，请退出后执行 `launch.bat --safe-mode`。格式与限制见 [Plugin 开发指南](Plugin开发指南.md)。
+从发布页单独下载 `1999DeskPaper-music-plugin-v1.1.0.zip`，在「设置 → 插件」导入后打开音乐播放器开关。其他插件也通过同一入口导入并启用。再次导入同一作者、同一 ID 的更高版本可更新。插件保存在项目的 plugins 目录，更新主程序时请保留此目录。如需临时跳过插件，请退出后执行 `launch.bat --safe-mode`。格式与限制见 [Plugin 开发指南](Plugin开发指南.md)。

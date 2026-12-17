@@ -452,7 +452,15 @@ class RuntimeDiagnostics(PanelDialog):
         self.deadline = monotonic() + 8
         self.samples = {}
         self.sample_layers(0)
-        QTimer.singleShot(800, self, lambda: self.sample_layers(1))
+        sample_delay = 4000 if self.model_expected and not self.model_missing else 800
+        self.minimum_sample_ms = sample_delay + 350
+        token = self.token
+
+        def sample_end():
+            if token == self.token and self.timer.isActive():
+                self.sample_layers(1)
+
+        QTimer.singleShot(sample_delay, self, sample_end)
         arguments = json.dumps([self.token, url, play_sample])
         desk.character_stage.page().runJavaScript(f"window.startRuntimeCheck?.(...{arguments})")
         self.timer.start()
@@ -482,7 +490,7 @@ class RuntimeDiagnostics(PanelDialog):
         if result.get('elapsedMs',0)<5000 and any('检查中' in row for row in result.get('diagnostics',[])):
             return
         if (result and result["token"] == self.token and result["voice"] != "pending"
-                and result["elapsedMs"] >= 1000):
+                and result["elapsedMs"] >= self.minimum_sample_ms):
             self.finish(result)
 
     def finish(self, result=None):
