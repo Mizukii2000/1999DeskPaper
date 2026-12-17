@@ -544,8 +544,9 @@ class DesktopClicks:
     def foreground_kind(self):
         u = self.user
         hwnd = u.GetForegroundWindow()
+        # Minimizing the last app can leave Windows with no active HWND or focus on the taskbar.
         if not hwnd:
-            return None
+            return "desktop"
         name = C.create_unicode_buffer(128)
         u.GetClassNameW(hwnd, name, len(name))
         u.GetShellWindow.restype = W.HWND
@@ -554,16 +555,18 @@ class DesktopClicks:
             return "desktop"
         if not self.desk.attached and hwnd == int(self.desk.winId()):
             return "desktop"
-        if name.value in {"", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "#32768", "tooltips_class32"}:
+        if name.value in {"Shell_TrayWnd", "Shell_SecondaryTrayWnd"}:
+            return "desktop"
+        if name.value in {"#32768", "tooltips_class32"}:
             return None
         pid = W.DWORD()
         u.GetWindowThreadProcessId(hwnd, C.byref(pid))
+        if u.IsIconic(hwnd) or not u.IsWindowVisible(hwnd):
+            return "desktop"
         if not pid.value or pid.value == os.getpid():
             return None
         if self.shell_surface(pid.value, name.value.casefold()):
             return "shell"
-        if u.IsIconic(hwnd) or not u.IsWindowVisible(hwnd):
-            return None
         monitor = u.MonitorFromWindow(hwnd, 2)
         if self.is_maximized(hwnd, monitor) or self.has_maximized_window(monitor):
             return "maximized"
