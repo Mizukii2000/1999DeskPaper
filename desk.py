@@ -982,7 +982,6 @@ class Desk(QWidget):
             diagnostics.failed("自启动配置更新失败", error)
         tray_menu.aboutToShow.connect(self.refresh_startup_action)
         self.refresh_startup_action()
-        tray_menu.addAction("恢复桌面显示", lambda: self.recover_desktop_display(manual=True))
         tray_menu.addAction("退出", QApplication.instance().quit)
         self.tray.setContextMenu(tray_menu)
         self.tray_menu = tray_menu
