@@ -158,7 +158,7 @@ def voice_pack(slug, cache, assets, *, language="en"):
         return [(folder / row["file"], row["text"], row["stem"]) for row in index]
 
 
-def choose_voice(slug, stem, cache, assets, previous=None, *, allow_download=True, language="en"):
+def choose_voice(slug, stem, cache, assets, previous=None, *, allow_download=True, language="en", allowed_scores=None):
     if language not in VOICE_LANGUAGES:
         language = "en"
     existing = load_index(voice_folder(assets, slug, language))
@@ -170,11 +170,102 @@ def choose_voice(slug, stem, cache, assets, previous=None, *, allow_download=Tru
         if not existing and allow_download:
             existing = voice_pack(slug, cache, assets, language=language)
     if not existing and language != "en":
-        return choose_voice(slug, stem, cache, assets, previous, allow_download=False)
+        return choose_voice(slug, stem, cache, assets, previous, allow_download=False,
+                            allowed_scores=allowed_scores)
+    music = []
+    if slug == "voyager":
+        music = [row for row in existing if row[0].name in (allowed_scores or ())
+                 and voyager_instrumental(row[1])]
+        existing = [row for row in existing if not voyager_instrumental(row[1])]
     matching = [row for row in existing if row[2] == stem]
     generic = [row for row in existing if not row[2]]
-    candidates = matching or generic or existing
+    candidates = (matching or generic or existing) + music
     return random.choice([row for row in candidates if row[0].name != previous] or candidates) if candidates else None
+
+
+VOYAGER_DEFAULT_PAIRS = {
+    "304803": {
+        "4cbab130f73c856e0cfc25e5.ogg": {
+            "motion": "b_m_fangzhi.motion3.json",
+            "offset": 1.6
+        },
+        "e35e525dd72ea86383387358.ogg": {
+            "motion": "b_m_qinmiwanshang.motion3.json",
+            "offset": 0.4
+        },
+        "163929b294194740adce13c6.ogg": {
+            "motion": "b_m_biaoyang1.motion3.json",
+            "offset": 1.6
+        },
+        "35b7e1d938ebb320c8de7be2.ogg": {
+            "motion": "b_m_biandui.motion3.json",
+            "offset": 1.4
+        },
+        "c85503b66bccd0d86f1ccac8.ogg": {
+            "motion": "b_m_shiyi.motion3.json",
+            "offset": 1.5
+        },
+        "e30b0ac6132d5a28250b8bd6.ogg": {
+            "motion": "b_m_zhandou.motion3.json",
+            "offset": 1.5
+        },
+        "fa675ab9150ada711cf00575.ogg": {
+            "motion": "b_m_shiyi.motion3.json",
+            "offset": 1.6
+        },
+        "5be775a694c4b8e58ce97573.ogg": {
+            "motion": "b_m_jineng2.motion3.json",
+            "offset": 1.2
+        },
+        "02aa5eae36e8f403466585b8.ogg": {
+            "motion": "b_m_jineng3.motion3.json",
+            "offset": 1.4
+        },
+        "9de5c8950135dea667b30690.ogg": {
+            "motion": "b_m_tupo3.motion3.json",
+            "offset": 1.6
+        },
+        "6b892bc6862e301671e7d87b.ogg": {
+            "motion": "b_yanzou.motion3.json",
+            "offset": 0.9
+        },
+        "3ba1db9ba076208becd52ce9.ogg": {
+            "motion": "b_m_biandui.motion3.json",
+            "offset": 0.8
+        },
+        "820406de393c6470bd009b00.ogg": {
+            "motion": "b_m_jineng1.motion3.json",
+            "offset": 1.5
+        },
+        "68e8338ae7864e2c7f7445e8.ogg": {
+            "motion": "b_m_jineng1.motion3.json",
+            "offset": 1.4
+        },
+        "73652fd5535db039f938a7f2.ogg": {
+            "motion": "b_yanzou.motion3.json",
+            "offset": 1.0
+        },
+        "54a71609a742ed7d907edc43.ogg": {
+            "motion": "b_m_jineng1.motion3.json",
+            "offset": 1.4
+        }
+    },
+    "304805": {
+        "9de5c8950135dea667b30690.ogg": {
+            "motion": "b_yanzou2.motion3.json",
+            "offset": 1.6
+        },
+        "6b892bc6862e301671e7d87b.ogg": {
+            "motion": "b_yanzou2.motion3.json",
+            "offset": 0.9
+        }
+    }
+}
+
+
+def voyager_instrumental(text):
+    return any(re.search(r"音乐|乐曲|弦音|音符|旋律|乐句", cue)
+               for cue in re.findall(r"\*([^*]+)\*", text))
 
 
 EXPRESSION_MOTIONS = {

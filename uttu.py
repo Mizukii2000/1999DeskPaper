@@ -517,6 +517,46 @@ def cached_interaction_motions(stem, cache, bundled):
     return files
 
 
+VOYAGER_PERFORMANCE = re.compile(r"b_yanzou[0-9]*\.motion3\.json")
+VOYAGER_GESTURES = {"b_wenhou.motion3.json", "b_diantou.motion3.json", "b_zhaoshou.motion3.json"}
+
+
+def voyager_dialogue_motion(stem, assets, previous=None):
+    if not stem.isdigit():
+        return None
+    folder = assets / "l2d" / "interactions" / stem / "motions"
+    options = [path for path in folder.glob("*.motion3.json")
+               if VOYAGER_BODY_ACTION.fullmatch(path.name)
+               and not path.name.startswith("b_m_")
+               and not VOYAGER_PERFORMANCE.fullmatch(path.name)
+               and path.name != "b_idle.motion3.json" and path.is_file() and path.stat().st_size]
+    return random.choice([path for path in options if path.name != previous] or options) if options else None
+
+
+VOYAGER_BODY_ACTION = re.compile(r"b_[\w.-]+\.motion3\.json")
+
+
+def preload_voyager_motions(stem, assets, *, all_body=False):
+    refs = cubism_catalog(stem, assets)["FileReferences"]
+    folder = assets / "l2d" / "interactions" / stem
+    for clips in refs.get("Motions", {}).values():
+        for clip in clips:
+            name = clip.get("File", "")
+            if not name.startswith("motions/"):
+                continue
+            relative = resource_path(name)
+            if all_body:
+                if not VOYAGER_BODY_ACTION.fullmatch(relative.name):
+                    continue
+            elif relative.name not in VOYAGER_GESTURES and not VOYAGER_PERFORMANCE.fullmatch(relative.name):
+                continue
+            try:
+                download(f"{MODELS}/{stem}/" + quote(relative.as_posix()), folder / relative)
+            except HTTPError as error:
+                if error.code != 404:
+                    raise
+
+
 def interaction_motion(stem, cache, bundled, previous=None):
     """Pick from local files only. The click never waits for a download."""
     if not stem.isdigit():

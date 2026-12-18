@@ -1479,7 +1479,10 @@ class Desk(QWidget):
         slug = self.state.get("character", "marsha")
 
         def warm():
-            uttu.preload_interaction_motions(stem, CHARACTERS, CHARACTERS)
+            if slug == 'voyager':
+                uttu.preload_voyager_motions(stem, CHARACTERS, all_body=True)
+            else:
+                uttu.preload_interaction_motions(stem, CHARACTERS, CHARACTERS)
             if slug in ("marsha", "sentinel"):
                 for mood in voice.EXPRESSION_MOTIONS:
                     voice.voice_expression(stem, mood, CHARACTERS, CHARACTERS)
@@ -1490,6 +1493,19 @@ class Desk(QWidget):
                 self.warmed_stems.discard(stem)
 
         submit(warm, warmed)
+
+    def voyager_pair_for(self, stem, clip_name):
+        pairs = self.state.get("voyager_pairs", {})
+        local = pairs.get(stem, {}).get(clip_name) or voice.VOYAGER_DEFAULT_PAIRS.get(stem, {}).get(clip_name)
+        if local:
+            return local
+        reference = pairs.get("304803", {}).get(clip_name) or voice.VOYAGER_DEFAULT_PAIRS["304803"].get(clip_name)
+        if not reference or stem in {"304803", "304805"}:
+            return {}
+        motion = reference.get("motion", "")
+        if not uttu.VOYAGER_BODY_ACTION.fullmatch(motion):
+            return {}
+        return reference
 
     def interact_at(self, x, y, target=None):
         if self.person_mode != "show":
@@ -1510,20 +1526,51 @@ class Desk(QWidget):
             self.plugins.clicked()
             action = None
             line = None
-            if not request["spine"]:
+            voyager = slug == "voyager" and not request["spine"]
+            instrumental = False
+            if not voyager and not request["spine"]:
                 try:
                     action = uttu.interaction_motion(
                         stem, CHARACTERS, CHARACTERS, self.last_actions.get(stem)
                     )
                 except OSError:
                     pass
+            allowed_scores = None
+            if voyager:
+                pairs = self.state.get("voyager_pairs", {})
+                keys = set(pairs.get(stem, {})) | voice.VOYAGER_DEFAULT_PAIRS.get(stem, {}).keys()
+                if stem != "304805":
+                    keys.update(pairs.get("304803", {}), voice.VOYAGER_DEFAULT_PAIRS["304803"])
+                motions = CHARACTERS / "l2d" / "interactions" / stem / "motions"
+                allowed_scores = set()
+                for name in keys:
+                    motion = self.voyager_pair_for(stem, name).get("motion", "")
+                    if uttu.VOYAGER_BODY_ACTION.fullmatch(motion) and (motions / motion).is_file():
+                        allowed_scores.add(name)
             try:
                 line = voice.choose_voice(
                     slug, stem, CHARACTERS, CHARACTERS, self.last_voices.get(stem), allow_download=False,
                     language=self.state.get("characters", {}).get(slug, {}).get("voice_language", "en"),
+                    allowed_scores=allowed_scores,
                 )
             except (OSError, ValueError):
                 pass
+            if voyager:
+                instrumental = bool(line and voice.voyager_instrumental(line[1]))
+                if not instrumental:
+                    try:
+                        action = uttu.voyager_dialogue_motion(stem, CHARACTERS, self.last_actions.get(stem))
+                    except OSError:
+                        pass
+            violin_offset = None
+            if voyager and instrumental:
+                pair = self.voyager_pair_for(stem, line[0].name)
+                filename = pair.get("motion", "")
+                if uttu.VOYAGER_BODY_ACTION.fullmatch(filename):
+                    candidate = CHARACTERS / "l2d" / "interactions" / stem / "motions" / filename
+                    if candidate.is_file():
+                        action = candidate
+                        violin_offset = pair.get("offset", 0)
             if action:
                 self.last_actions[stem] = action.name
             sound = None
@@ -1533,7 +1580,9 @@ class Desk(QWidget):
                 sound = {
                     "url": QUrl.fromLocalFile(str(path)).toString(),
                     "text": transcript,
-                    "mood": voice.voice_mood(slug, transcript, CHARACTERS),
+                    "mood": None if instrumental else voice.voice_mood(slug, transcript, CHARACTERS),
+                    "instrumental": instrumental,
+                    "violinOffset": violin_offset,
                 }
                 if sound["mood"] and not request["spine"]:
                     try:

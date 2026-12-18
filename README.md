@@ -1,10 +1,10 @@
-# 1999DeskPaper v1.3.2
+# 1999DeskPaper v1.3.3
 
 Windows 互动壁纸工具。支持本地壁纸、角色动画、点击语音和跟随所选程序的音量驱动口型。
 
 ## 覆盖更新
 
-从托盘退出程序，备份原目录和 %LOCALAPPDATA%\1999Desk。将 1999DeskPaper-v1.3.2-update.zip 解压到原 launch.bat 所在目录，选择替换同名文件，再双击 launch.bat。无需卸载或逐版更新。请勿运行旧版卸载脚本。
+从托盘退出程序，备份原目录和 %LOCALAPPDATA%\1999Desk。将 1999DeskPaper-v1.3.3-update.zip 解压到原 launch.bat 所在目录，选择替换同名文件，再双击 launch.bat。无需卸载或逐版更新。请勿运行旧版卸载脚本。
 
 ## 安装和启动
 

@@ -449,7 +449,7 @@ function hideRigMarkers(model) {
     const lips = lipIds.map(name => indicesByName.indexOf(name)).filter(index => index >= 0);
     internal.on('beforeModelUpdate', () => {
         paintVoiceFace(model, core);
-        if (speech?.model === model || desktopVoice.active) {
+        if ((speech?.model === model || desktopVoice.active) && !speech?.instrumental) {
             const level = speech?.model === model ? voiceLevel() : desktopVoiceLevel();
             if (speech?.model !== model && level > 0.01) {
                 const motion = desktopVoice.mouth;
@@ -460,7 +460,8 @@ function hideRigMarkers(model) {
                     core.setParameterValueByIndex(index, talkCurveValue(curve.Segments, time));
                 }
             }
-            for (const index of lips) core.setParameterValueByIndex(index, level, 0.85);
+            const weight = speech?.model === model && !speech.startedSpeaking ? 1 : 0.85;
+            for (const index of lips) core.setParameterValueByIndex(index, level, weight);
         }
         if (speech?.model !== model) {
             applyReadingFace(core, indicesByName, lips, desktopVoice.face);
@@ -749,7 +750,8 @@ async function prepareSpeech(line) {
         await readySpeechAudio();
         return {
             buffer: await decodeVoice(line.url, audioContext), text: line.text,
-            mood: line.mood, pose: line.pose, face: line.face,
+            mood: line.mood, pose: line.pose, face: line.face, instrumental: line.instrumental,
+            violinOffset: line.violinOffset,
         };
     } catch (error) {
         logRuntimeEvent('互动语音读取或解码失败');
@@ -760,7 +762,7 @@ async function prepareSpeech(line) {
 
 const captionCharacters = new Intl.Segmenter('zh', { granularity: 'grapheme' });
 
-function captionParagraphs(text) {
+function captionParagraphs(text = '') {
     return text.replace(/<br\s*\/?\s*>/gi, '\n')
         .split(/\r\n?|[\n\u2028\u2029]/)
         .map(line => line.trim()).filter(Boolean);
@@ -891,20 +893,23 @@ function stopVoiceFace(line) {
     }
 }
 
-function beginSpeech(prepared, model, spineModel) {
+function beginSpeech(prepared, model, spineModel, playbackRate = 1) {
     if (!prepared) return;
     const source = audioContext.createBufferSource();
     const analyser = audioContext.createAnalyser();
     analyser.fftSize = 512;
     source.buffer = prepared.buffer;
+    source.playbackRate.value = playbackRate;
     source.connect(analyser);
     analyser.connect(audioContext.destination);
     const line = {
-        source, analyser, model, spine: spineModel,
+        source, analyser, model, spine: spineModel, instrumental: prepared.instrumental,
         samples: new Float32Array(analyser.fftSize), level: 0,
     };
     speech = line;
-    line.pages = captionSchedule(prepared.text, prepared.buffer.duration);
+    const offset = Number(prepared.violinOffset) || 0;
+    const skip = Math.min(Math.max(0, -offset), Math.max(0, prepared.buffer.duration - 0.01));
+    line.pages = captionSchedule(prepared.text, (prepared.buffer.duration - skip) / playbackRate);
     line.page = 0;
     source.onended = () => {
         if (speech === line) {
@@ -912,10 +917,10 @@ function beginSpeech(prepared, model, spineModel) {
             endSpeech();
         }
     };
-    line.startedAt = audioContext.currentTime;
-    source.start(line.startedAt);
+    line.startedAt = audioContext.currentTime + Math.max(0, offset);
+    source.start(line.startedAt, skip);
     logRuntimeEvent('互动语音已提交播放（Web Audio：' + audioContext.state + '）');
-    startVoiceFace(line, prepared);
+    line.pendingFace = prepared;
     if (line.pages.length) {
         bubble.hidden = false;
         showCaption(line, line.pages[0].text);
@@ -944,6 +949,13 @@ function voiceLevel() {
     for (const sample of speech.samples) energy += sample * sample;
     const rms = Math.sqrt(energy / speech.samples.length);
     const target = Math.min(1, Math.max(0, (rms - 0.015) * 5));
+    if (!speech.startedSpeaking && target > 0 && !speech.instrumental) {
+        speech.startedSpeaking = true;
+        if (speech.pendingFace) {
+            startVoiceFace(speech, speech.pendingFace);
+            speech.pendingFace = null;
+        }
+    }
     speech.level += (target - speech.level) * (target > speech.level ? 0.6 : 0.3);
     return speech.level;
 }
@@ -1002,7 +1014,7 @@ async function prepareCubismAction(model, url) {
         return false;
     }
     clip.setIsLoop(false);
-    return group;
+    return { group, duration: clip.getDuration() };
 }
 
 window.playCharacterAction = async function (token, url, line) {
@@ -1014,21 +1026,30 @@ window.playCharacterAction = async function (token, url, line) {
             console.warn('L2D interaction', error);
             return null;
         });
-        const [prepared, group] = await Promise.all([prepareSpeech(line), motion]);
+        const [prepared, action] = await Promise.all([prepareSpeech(line), motion]);
+        const group = action?.group;
         if (pendingAction !== request) return;
+        let playbackRate = 1;
+        if (line?.instrumental) {
+            if (!prepared || !group) return;
+            if (line.violinOffset == null) playbackRate = prepared.buffer.duration / action.duration;
+            if (!(playbackRate >= 0.75 && playbackRate <= 1.15)) return;
+        }
         if (request.spine) {
             spineAction(request.spine);
         } else {
             try {
                 const played = group && await request.model.motion(group, 0, PIXI.live2d.MotionPriority.FORCE);
+                if (line?.instrumental && !played) return;
                 if (!played && !prepared && pendingAction === request) {
                     showActionNotice('暂时无法加载此造型的互动动作。');
                 }
             } catch (error) {
                 console.warn('L2D interaction', error);
+                if (line?.instrumental) return;
             }
         }
-        if (pendingAction === request) beginSpeech(prepared, request.model, request.spine);
+        if (pendingAction === request) beginSpeech(prepared, request.model, request.spine, playbackRate);
     } catch (error) {
         logRuntimeEvent('角色互动执行失败');
         console.warn('Character interaction', error);
