@@ -7,7 +7,7 @@ import desk_diagnostics as diagnostics
 import sys
 import winreg
 
-from PySide6.QtCore import QByteArray, QElapsedTimer, QEvent, QPoint, QSize, Qt, QStandardPaths, QThread, QTimer, QUrl, Slot
+from PySide6.QtCore import QAbstractNativeEventFilter, QByteArray, QElapsedTimer, QEvent, QPoint, QSize, Qt, QStandardPaths, QThread, QTimer, QUrl, Slot
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QCursor, QFontDatabase, QIcon, QPainter, QPainterPath, QPixmap
 
@@ -825,6 +825,20 @@ class SecondDesktop(QWidget):
         self.owner.interact_at(x, y, self.stage)
 
 
+class DesktopResumeListener(QAbstractNativeEventFilter):
+    def __init__(self, desk):
+        super().__init__()
+        self.desk = desk
+
+    def nativeEventFilter(self, event_type, message):
+        if bytes(event_type) in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            event = W.MSG.from_address(int(message))
+            # Automatic resume and user-initiated resume can both arrive.
+            if event.message == 0x0218 and event.wParam in (0x0007, 0x0012):
+                self.desk.resume_timer.start()
+        return False, 0
+
+
 class Desk(QWidget):
     make_menu_button = staticmethod(menu_button)
     default_wallpaper = find_default_background()
@@ -968,6 +982,7 @@ class Desk(QWidget):
             diagnostics.failed("自启动配置更新失败", error)
         tray_menu.aboutToShow.connect(self.refresh_startup_action)
         self.refresh_startup_action()
+        tray_menu.addAction("恢复桌面显示", lambda: self.recover_desktop_display(manual=True))
         tray_menu.addAction("退出", QApplication.instance().quit)
         self.tray.setContextMenu(tray_menu)
         self.tray_menu = tray_menu
@@ -994,6 +1009,14 @@ class Desk(QWidget):
             self.host_timer.timeout.connect(self.check_desktop_host)
             self.host_timer.start(1000)
         app = QApplication.instance()
+        self.recovery_generation = 0
+        self.resume_timer = QTimer(self)
+        self.resume_timer.setSingleShot(True)
+        self.resume_timer.setInterval(250)
+        self.resume_timer.timeout.connect(self.recover_desktop_display)
+        self.resume_listener = DesktopResumeListener(self)
+        app.installNativeEventFilter(self.resume_listener)
+        app.aboutToQuit.connect(lambda: app.removeNativeEventFilter(self.resume_listener))
         app.screenAdded.connect(self.watch_screen)
         app.screenRemoved.connect(self.queue_layout)
         app.primaryScreenChanged.connect(self.queue_layout)
@@ -1133,6 +1156,85 @@ class Desk(QWidget):
             diagnostics.event("桌面窗口恢复")
             self.update_stage()
             QTimer.singleShot(500, self, self.sync_screens)
+
+    def recover_desktop_display(self, *, manual=False):
+        self.recovery_generation += 1
+        generation = self.recovery_generation
+        diagnostics.event("桌面显示恢复开始", "手动" if manual else "休眠唤醒")
+        for delay in (0, 1000, 3000, 5000):
+            QTimer.singleShot(delay, self, lambda delay=delay:
+                              self.recheck_desktop_display(generation, delay, manual))
+
+    def recheck_desktop_display(self, generation, delay, manual):
+        if generation != self.recovery_generation:
+            return
+        if self.attached:
+            self.check_desktop_host()
+            self.sync_screens()
+        for window in (self, self.second):
+            if window is None:
+                continue
+            overlay = getattr(window, "character_overlay", None)
+            self.recover_view(window, window.stage, window, generation, delay, manual)
+            if overlay:
+                overlay.setGeometry(window.desktop_screen.geometry())
+                self.recover_view(overlay, overlay.view, window, generation, delay, manual)
+
+    def recover_view(self, owner, view, window, generation, delay, manual):
+        view.setGeometry(owner.rect())
+        view.page().setVisible(view.isVisible())
+        view.update()
+        reload_if_needed = delay == 5000 or (manual and delay == 1000)
+        def still_current():
+            if generation != self.recovery_generation or window not in (self, self.second):
+                return False
+            return owner is window or getattr(window, "character_overlay", None) is owner
+
+        if not reload_if_needed:
+            if delay == 0 and view.width() > 1:
+                # Give Chromium two distinct widget sizes even when the display mode did not change.
+                view.resize(view.width() - 1, view.height())
+
+                def restore_size():
+                    if still_current():
+                        view.setGeometry(owner.rect())
+                        view.page().runJavaScript("window.desktopRenderMetrics?.(true)")
+
+                QTimer.singleShot(50, self, restore_size)
+            else:
+                view.page().runJavaScript("window.desktopRenderMetrics?.(false)")
+            return
+
+        pending = True
+
+        def complete(raw):
+            nonlocal pending
+            if not pending:
+                return
+            pending = False
+            if not still_current() or not view.isVisible():
+                return
+            overlay = owner is not window
+            try:
+                info = json.loads(raw or "{}")
+                width = view.width()
+                height = view.height()
+                dpr = view.devicePixelRatioF()
+                healthy = (abs(info["width"] - width) <= 2 and abs(info["height"] - height) <= 2
+                           and abs(info["dpr"] - dpr) < 0.05 and info["canvasFits"])
+            except (ValueError, TypeError, KeyError):
+                healthy = False
+            if healthy and not (manual and delay == 1000):
+                return
+            diagnostics.event("桌面渲染页面重载", ("置顶层" if overlay else "桌面层"))
+            if overlay:
+                remove_overlay(window)
+                self.update_stage()
+            elif not view.page().isLoading():
+                view.reload()
+
+        view.page().runJavaScript("window.desktopRenderMetrics?.(false)", complete)
+        QTimer.singleShot(1000, self, lambda: complete(None))
 
     def refresh_system_background(self):
         for window, key in ((self, "show_wallpaper"), (self.second, "second_show_wallpaper")):

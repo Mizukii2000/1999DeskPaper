@@ -355,6 +355,25 @@ function frameModel() {
 }
 window.addEventListener('resize', frameModel);
 
+window.desktopRenderMetrics = function (force) {
+    if (force && current) {
+        // Resize the existing back buffer even if Qt reports the same logical dimensions.
+        lastCanvasWidth = lastCanvasHeight = 0;
+    }
+    frameModel();
+    const dpr = window.devicePixelRatio || 1;
+    const canvas = current && renderer?.view.isConnected ? renderer.view : null;
+    const spineCanvas = spineScene?.player?.canvas;
+    const fits = (surface, width, height) => Math.abs(surface.width - width * dpr) <= 2 &&
+                                             Math.abs(surface.height - height * dpr) <= 2;
+    return JSON.stringify({
+        width: innerWidth, height: innerHeight, dpr,
+        canvasFits: canvas ? fits(canvas, character.clientWidth, character.clientHeight) :
+            !spineCanvas || fits(spineCanvas, spineCanvas.clientWidth, spineCanvas.clientHeight),
+    });
+};
+
+
 function watchPixelRatio() {
     const resolution = window.devicePixelRatio || 1;
     window.matchMedia(`(resolution: ${resolution}dppx)`).addEventListener('change', () => {

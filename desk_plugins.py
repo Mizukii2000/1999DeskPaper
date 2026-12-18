@@ -1,7 +1,7 @@
 """Declarative desktop plugins and checksum-verified official packages."""
 from importlib import import_module, invalidate_caches
 from hashlib import sha256
-import io
+from tempfile import TemporaryDirectory
 import json
 import re
 import shutil
@@ -19,6 +19,24 @@ import desk_diagnostics as diag
 
 OFFICIAL_MANIFESTS = {
     "local_music": {'id': 'deskpaper-music', 'name': '音乐播放器', 'author': '1999DeskPaper', 'version': '1.1.0', 'minAppVersion': '1.3.0', 'apiVersion': 1, 'description': '可以导入本地歌曲、创建歌单，也能播放内置的「箱中气候」。开启自动播放后，每次打开 1999DeskPaper 都会自动放歌。', 'feature': 'local_music', 'slot': 'top-left', 'permissions': ['music.local', 'menu.button'], 'button': '♫', 'menuPosition': 'before-wallpaper'},
+}
+
+WEATHER_ASSETS = {
+    'playlist.json': (2560, 'bfd25fe545d85b26f10b433981f9a136a8034649cd9625e891605033b6d158c2'),
+    '01.flac': (16655454, 'df4d019a237f9dd3ca5e01de77df0648d6e9bbe5bad03292ed988d981ace5acb'),
+    '01-intro.flac': (17816838, '9662ff229d35a2a62c8e2facc67cec9bbddaeee5cfbe966c321af47932cc571a'),
+    '02.flac': (17508900, 'd94297c4eeb254a950cc90da36fb1ccf276a67e8e087029a32af943129c5a960'),
+    '02-intro.flac': (18751093, 'bbd1944c10fd33b9781cb840316d5d8ba9cf1bb4d1ee140c6e2b9ca332d6ecfa'),
+    '06.flac': (20325066, '472c08fb1275dde9f67947a338ce4ed64ff168b207dd62a6d1189c6512be31fe'),
+    '06-intro.flac': (21758211, '0fe156757eb7f6627e2012e1c8a4813af4ebec9a5e755e4a6bed00e3dd352912'),
+    '07.flac': (15475247, '3a76bd59f00fd78b026f6def11c3c97d388f0055275d848adb0836bf2635db91'),
+    '07-intro.flac': (16560048, '3d623111e0b78438fa9f6d37f185418c9cec7b3c2e3e5bf677882b8b3872ed5e'),
+    '08.flac': (12549448, '45b50768e8880804fd16b11fa0b812a89cdc2881c75dc6b2f05d88ba0f292725'),
+    '08-intro.flac': (13272985, '2605ea2804d75eead7f78e228f1167ab75ab3433f5b00a29740822d8e5059f61'),
+    '09.flac': (17410947, '6a4434e29e9db4277d4e796304c7677b76f06be07b89ee6e6dfa1cf284f49359'),
+    '09-intro.flac': (18617860, '7bb611b726a4ac0679a221f584456976c9c9c3deba95d39171e1e7ee517bbc61'),
+    '10.flac': (20075802, 'e01a2fe26aea5e231e1c5084056e5aaa6840bf2ce22db4f259145c64fb5c1277'),
+    '10-intro.flac': (21534286, '3a2db635526366383ef45bfe5ebf7a9a15580dd77422180ace4114e6b04563f4'),
 }
 
 ID = re.compile(r"[a-z][a-z0-9]{1,23}(?:-[a-z0-9]{1,24}){1,3}")
@@ -65,6 +83,9 @@ def validate(m):
     if type(m) is dict and "feature" in m:
         bundled_id(m["feature"])
         official = OFFICIAL_MANIFESTS[m["feature"]]
+        if m.get("version") == "1.1.1":
+            official = dict(official, version="1.1.1", minAppVersion="1.3.1")
+        require(version(official["minAppVersion"]) <= version(diag.VERSION.lstrip("v")), "请先升级主程序")
         comparable = dict(m)
         if m.get("version") == "1.0.0" and m.get("minAppVersion") == "1.2.1":
             comparable.update(version=official["version"], minAppVersion=official["minAppVersion"])
@@ -112,10 +133,10 @@ def official_files(pid):
 
 def read_package(path, *, include_code=False):
     maximum = 512 * 1024
-    with path.open("rb") as stream:
-        data = stream.read(maximum + 1)
-    require(len(data) <= maximum, "ZIP 不能超过 512 KiB")
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+    compressed_size = path.stat().st_size
+    require(compressed_size <= maximum + sum(size for size, _ in WEATHER_ASSETS.values()),
+            "插件 ZIP 过大")
+    with zipfile.ZipFile(path) as archive:
         entries = archive.infolist()
         by_name = {item.orig_filename: item for item in entries}
         require(len(entries) == len(by_name) and "manifest.json" in by_name, "插件 ZIP 清单缺失或存在重名文件")
@@ -127,7 +148,9 @@ def read_package(path, *, include_code=False):
         payload = {}
         if "feature" in manifest:
             files = official_files(manifest["id"])
-            require(files and set(by_name) == {"manifest.json", *("code/" + name for name in files)},
+            audio = WEATHER_ASSETS if manifest["version"] == "1.1.1" else {}
+            require(files and set(by_name) == {"manifest.json", *("code/" + name for name in files),
+                                               *("weather/" + name for name in audio)},
                     "请重新下载最新版官方插件 ZIP")
             for name, digest in files.items():
                 item = by_name["code/" + name]
@@ -137,10 +160,52 @@ def read_package(path, *, include_code=False):
                 contents = archive.read(item)
                 require(sha256(contents).hexdigest() == digest, "官方插件文件校验失败")
                 payload[name] = contents
+            for name, (size, _) in audio.items():
+                member = by_name["weather/" + name]
+                require(member.compress_type == zipfile.ZIP_STORED and not member.flag_bits & 1
+                        and (member.external_attr >> 16) & 0o170000 in (0, 0o100000)
+                        and member.file_size == size and member.compress_size == size,
+                        "箱中气候资源格式不正确")
         else:
-            require(len(data) <= 65536 and set(by_name) == {"manifest.json"},
+            require(compressed_size <= 65536 and set(by_name) == {"manifest.json"},
                     "普通插件 ZIP 最多 64 KiB，且只允许包含 manifest.json")
         return (manifest, payload) if include_code else manifest
+
+
+def install_weather(path, app_root):
+    app_root = app_root.resolve()
+    parent = app_root
+    for name in ("assets", "music"):
+        parent = parent / name
+        require(not parent.is_symlink() and not parent.is_junction()
+                and (not parent.exists() or parent.is_dir()), "音乐资源路径必须是普通目录")
+        parent.mkdir(exist_ok=True)
+    destination = parent / "suitcase-weather"
+    require(not destination.is_symlink() and not destination.is_junction()
+            and (not destination.exists() or destination.is_dir()), "箱中气候路径必须是普通目录")
+    with TemporaryDirectory(prefix=".weather-", dir=parent) as temp, zipfile.ZipFile(path) as archive:
+        stage = Path(temp)
+        for name, (expected_size, expected_hash) in WEATHER_ASSETS.items():
+            entry = archive.getinfo("weather/" + name)
+            require(entry.file_size == expected_size and entry.compress_type == zipfile.ZIP_STORED,
+                    "箱中气候资源大小不正确")
+            digest = sha256()
+            with archive.open(entry) as original, (stage / name).open("xb") as output:
+                while block := original.read(1024 * 1024):
+                    digest.update(block)
+                    output.write(block)
+            require(digest.hexdigest() == expected_hash, "箱中气候资源校验失败")
+        if not destination.exists():
+            destination.mkdir()
+        for name in WEATHER_ASSETS:
+            target = destination / name
+            require(not target.is_symlink() and not target.is_junction()
+                    and (not target.exists() or target.is_file()), "箱中气候目标文件无效")
+        # Keep existing local tracks and install the catalog after the audio files.
+        for name in sorted(WEATHER_ASSETS, key=lambda name: name == "playlist.json"):
+            target = destination / name
+            if not target.exists():
+                (stage / name).replace(target)
 
 
 class Plugins:
@@ -558,6 +623,8 @@ class PluginPanel(QWidget):
                        f"权限：{', '.join(m['permissions'])}\n仅安装来自可信来源的插件。是否继续？")
                 if QMessageBox.question(self, title, msg) != QMessageBox.StandardButton.Yes:
                     return
+                if m.get("feature") == "local_music" and m["version"] == "1.1.1":
+                    install_weather(Path(path), self.manager.root.parent)
                 record = dict(manifest=m, enabled=bool(old and old["enabled"]),
                               slot=old["slot"] if old else m["slot"])
             else:
