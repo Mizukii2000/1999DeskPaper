@@ -521,15 +521,19 @@ VOYAGER_PERFORMANCE = re.compile(r"b_yanzou[0-9]*\.motion3\.json")
 VOYAGER_GESTURES = {"b_wenhou.motion3.json", "b_diantou.motion3.json", "b_zhaoshou.motion3.json"}
 
 
-def voyager_dialogue_motion(stem, assets, previous=None):
+def voyager_dialogue_files(stem, assets):
     if not stem.isdigit():
-        return None
+        return []
     folder = assets / "l2d" / "interactions" / stem / "motions"
-    options = [path for path in folder.glob("*.motion3.json")
+    return [path for path in folder.glob("*.motion3.json")
                if VOYAGER_BODY_ACTION.fullmatch(path.name)
                and not path.name.startswith("b_m_")
                and not VOYAGER_PERFORMANCE.fullmatch(path.name)
                and path.name != "b_idle.motion3.json" and path.is_file() and path.stat().st_size]
+
+
+def voyager_dialogue_motion(stem, assets, previous=None, *, disabled=()):
+    options = [path for path in voyager_dialogue_files(stem, assets) if path.name not in disabled]
     return random.choice([path for path in options if path.name != previous] or options) if options else None
 
 
@@ -557,11 +561,12 @@ def preload_voyager_motions(stem, assets, *, all_body=False):
                     raise
 
 
-def interaction_motion(stem, cache, bundled, previous=None):
+def interaction_motion(stem, cache, bundled, previous=None, *, disabled=()):
     """Pick from local files only. The click never waits for a download."""
     if not stem.isdigit():
         return None
     files = cached_interaction_motions(stem, cache, bundled)
+    files = {name: path for name, path in files.items() if name not in disabled}
     alternatives = [path for name, path in files.items() if name != previous]
     return random.choice(alternatives or list(files.values())) if files else None
 

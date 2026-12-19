@@ -7,6 +7,8 @@ from html.parser import HTMLParser
 import json
 import random
 import re
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -31,6 +33,7 @@ class VoicePanels(HTMLParser):
         self.garments = {}
         self.panel = None
         self.row = None
+        self.reading_title = False
 
     def handle_starttag(self, tag, attributes):
         attrs = dict(attributes)
@@ -54,12 +57,24 @@ class VoicePanels(HTMLParser):
             if self.panel is not None:
                 self.row = {"panel": self.panel}
         if self.row is not None:
+            if tag == "span" and "font-regular" in classes and "title" not in self.row:
+                self.row["title"] = ""
+                self.reading_title = True
             if attrs.get("data-zh"):
                 self.row["text"] = clean_transcript(attrs["data-zh"])
             if attrs.get("data-audio-path"):
                 self.row["path"] = attrs["data-audio-path"]
 
+    def handle_data(self, text):
+        if self.reading_title and self.row is not None:
+            self.row["title"] += text
+
+    def handle_endtag(self, tag):
+        if tag == "span":
+            self.reading_title = False
+
     def finish_row(self):
+        self.reading_title = False
         if self.row and self.row.get("text") and self.row.get("path"):
             self.rows.append(self.row)
         self.row = None
@@ -71,7 +86,7 @@ def clean_transcript(text):
     return re.sub(r"<[^>]+>", "", text).strip()
 
 
-def voice_rows(html):
+def voice_rows(html, *, titles=False):
     parser = VoicePanels()
     parser.feed(html)
     parser.finish_row()
@@ -85,8 +100,86 @@ def voice_rows(html):
             continue
         name = parser.tab.get(row["panel"], "")
         stem = parser.garments.get(name, "") if name != "default" else ""
-        result.setdefault(path, (text, stem))
+        result.setdefault(path, (text, stem, row.get("title", "").strip()) if titles else (text, stem))
     return result
+
+
+def cached_voice_categories(slug, cache):
+    if not slug or not re.fullmatch(r"[\w.-]+", slug) or slug in (".", ".."):
+        return {}
+    try:
+        data = json.loads((cache / f"{slug}.json").read_text(encoding="utf-8"))
+        return {key: row for key, row in data.items()
+                if isinstance(row, list) and len(row) == 2 and all(isinstance(x, str) for x in row)}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+VOICE_TITLES = {
+    "First Encounter": "初遇", "Suitcase Climate": "箱中气候", "To the Future": "致未来",
+    "Idle": "闲置", "Greetings": "问候", "Morning": "早晨", "Night": "夜晚",
+    "Bond: Morning": "羁绊·早晨", "Bond: Night": "羁绊·夜晚", "Hat and Hair": "帽与发",
+    "Sleeves and Hands": "袖与手", "Clothing and Torso": "衣着与身形", "Hobby": "爱好",
+    "Praise": "赞美", "Intimacy": "亲密", "Chitchat I": "闲聊 I", "Chitchat II": "闲聊 II",
+    "Monologue": "独白", "Deployment": "入队", "Pre-Battle": "战前",
+    "Select Incantation I": "择选咒语 I", "Select Incantation II": "择选咒语 II",
+    "Select Ultimate": "择选至终的仪式", "Select 3-star": "择选高阶咒语",
+    "Cast Arcane Skill I": "释放神秘术 I", "Cast Arcane Skill II": "释放神秘术 II",
+    "Cast Ultimate": "召唤至终的仪式", "Attacked I": "受敌 I", "Attacked II": "受敌 II",
+    "Battle Victory": "战斗胜利", "Insight": "洞悉", "Bottom of Insight": "洞悉之底",
+}
+
+
+def voice_categories(slug, cache):
+    if not slug or not re.fullmatch(r"[\w.-]+", slug) or slug in (".", ".."):
+        return {}
+    url = f"{uttu.SITE}/profiles/{quote(slug, safe='')}/?page=info&tab=voice"
+    rows = voice_rows(uttu.read(url), titles=True)
+    return save_voice_categories(slug, cache, rows)
+
+
+def save_voice_categories(slug, cache, rows):
+    result = cached_voice_categories(slug, cache)
+    if not rows:
+        return result
+    for relative, (_, stem, title) in rows.items():
+        key = sha256(relative.encode()).hexdigest()[:24] + ".ogg"
+        path = relative.lower()
+        group = ("outfit" if stem or "_vo_skin/" in path else "battle"
+                 if "fightingvoc" in path or "_skill/" in path else "normal")
+        result[key] = [group, VOICE_TITLES.get(title, title)]
+    cache.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=cache, delete=False, mode="w", encoding="utf-8") as stream:
+        temporary = Path(stream.name)
+        json.dump(result, stream, ensure_ascii=False)
+    try:
+        temporary.replace(cache / f"{slug}.json")
+    finally:
+        temporary.unlink(missing_ok=True)
+    return result
+
+
+
+def backfill_voice_categories(assets, legacy_cache):
+    cache = assets / "voice-category-cache"
+    voices = assets / "voices"
+    if not voices.is_dir():
+        return
+    for folder in sorted(voices.iterdir()):
+        if not folder.is_dir():
+            continue
+        slug = folder.name
+        installed = {
+            path.name for language in VOICE_LANGUAGES
+            for filename in ("index.json", "partial.json")
+            for path, _, _ in load_index(voice_folder(assets, slug, language), filename)
+        }
+        known = cached_voice_categories(slug, legacy_cache) | cached_voice_categories(slug, cache)
+        if installed - known.keys():
+            try:
+                voice_categories(slug, cache)
+            except (OSError, ValueError):
+                continue
 
 
 def load_bundled(slug, assets):
@@ -127,10 +220,12 @@ def voice_pack(slug, cache, assets, *, language="en"):
             recorded = None
         if recorded and isinstance(recorded, list) and len(installed) == len(recorded):
             return installed
-        rows = voice_rows(uttu.read(f"{uttu.SITE}/profiles/{quote(slug, safe='')}/?page=info&tab=voice"))
+        rows = voice_rows(uttu.read(f"{uttu.SITE}/profiles/{quote(slug, safe='')}/?page=info&tab=voice"),
+                          titles=True)
+        save_voice_categories(slug, cache / "voice-category-cache", rows)
 
         def fetch(item):
-            relative, (text, stem) = item
+            relative, (text, stem, _) = item
             name = sha256(relative.encode()).hexdigest()[:24] + ".ogg"
             try:
                 path = uttu.download(f"https://voice.merui.net/{language}/{quote(relative)}.ogg", folder / name)
@@ -158,7 +253,7 @@ def voice_pack(slug, cache, assets, *, language="en"):
         return [(folder / row["file"], row["text"], row["stem"]) for row in index]
 
 
-def choose_voice(slug, stem, cache, assets, previous=None, *, allow_download=True, language="en", allowed_scores=None):
+def voice_inventory(slug, cache, assets, *, allow_download=True, language="en"):
     if language not in VOICE_LANGUAGES:
         language = "en"
     existing = load_index(voice_folder(assets, slug, language))
@@ -170,8 +265,13 @@ def choose_voice(slug, stem, cache, assets, previous=None, *, allow_download=Tru
         if not existing and allow_download:
             existing = voice_pack(slug, cache, assets, language=language)
     if not existing and language != "en":
-        return choose_voice(slug, stem, cache, assets, previous, allow_download=False,
-                            allowed_scores=allowed_scores)
+        return voice_inventory(slug, cache, assets, allow_download=False)
+    return existing
+
+
+def choose_voice(slug, stem, cache, assets, previous=None, *, allow_download=True,
+                 language="en", allowed_scores=None, disabled=()):
+    existing = voice_inventory(slug, cache, assets, allow_download=allow_download, language=language)
     music = []
     if slug == "voyager":
         music = [row for row in existing if row[0].name in (allowed_scores or ())
@@ -179,7 +279,7 @@ def choose_voice(slug, stem, cache, assets, previous=None, *, allow_download=Tru
         existing = [row for row in existing if not voyager_instrumental(row[1])]
     matching = [row for row in existing if row[2] == stem]
     generic = [row for row in existing if not row[2]]
-    candidates = (matching or generic or existing) + music
+    candidates = [row for row in (matching or generic or existing) + music if row[0].name not in disabled]
     return random.choice([row for row in candidates if row[0].name != previous] or candidates) if candidates else None
 
 
@@ -380,8 +480,28 @@ def read_face(file):
     return data.get("Parameters", [])
 
 
+KIPERINA_FACIAL_EXPRESSIONS = {
+    "warm": ("e_weixiao",),
+    "curious": ("e_yihuo",),
+    "somber": ("e_nanguo", "e_diluo"),
+    "serious": ("e_renzhen", "e_chensi"),
+    "firm": ("e_zhaoji", "e_renzhen"),
+}
+
+
+def facial_expression_names(stem, mood):
+    expressions = (KIPERINA_FACIAL_EXPRESSIONS
+                   if re.fullmatch(r"31170[1-5]", stem or "") else FACIAL_EXPRESSIONS)
+    return expressions.get(mood, ())
+
+
+def facial_expression_disabled(stem, mood, disabled, available):
+    name = next((name for name in facial_expression_names(stem, mood) if name in available), None)
+    return mood in disabled or name in disabled
+
+
 def facial_expression(stem, mood, cache, assets, *, allow_download=True):
-    names = FACIAL_EXPRESSIONS.get(mood, ())
+    names = facial_expression_names(stem, mood)
     if not names or not stem.isdigit():
         return []
     bundled = assets / "l2d" / "facial-expressions" / stem

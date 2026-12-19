@@ -840,6 +840,7 @@ class DesktopResumeListener(QAbstractNativeEventFilter):
 
 
 class Desk(QWidget):
+    max_placed_people = 3
     make_menu_button = staticmethod(menu_button)
     default_wallpaper = find_default_background()
     character_assets = CHARACTERS
@@ -873,6 +874,8 @@ class Desk(QWidget):
                 self.state = {}
         except (ValueError, OSError):
             self.state = {}
+
+        self.enforce_placement_limit()
 
         try:
             uttu.migrate_wallpapers(self.backgrounds, self.state)
@@ -953,8 +956,18 @@ class Desk(QWidget):
         rows.setObjectName("l2dList")
         self.drawer_layout = QVBoxLayout(rows)
         self.drawer_layout.setContentsMargins(0, 0, 0, 0)
+        self.drawer_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.drawer_layout.setSpacing(0)
         self.drawer_scroll.setWidget(rows)
+        self.drawer_character_bar = QWidget(self.drawer)
+        self.drawer_character_bar.setFixedHeight(40)
+        self.drawer_character_row = QHBoxLayout(self.drawer_character_bar)
+        self.drawer_character_row.setContentsMargins(0, 0, 0, 4)
+        self.drawer_character_row.setSpacing(0)
+        self.drawer_character_widgets = {self.drawer_character_bar}
+        self.drawer_character_bar.installEventFilter(self)
+        self.drawer_character_bar.hide()
+        drawer.addWidget(self.drawer_character_bar)
         drawer.addWidget(self.drawer_scroll)
         self.drawer_status = QLabel()
         self.drawer_status.setObjectName("l2dStatus")
@@ -1040,8 +1053,14 @@ class Desk(QWidget):
         from desk_plugins import Plugins
         self.plugins = Plugins(self, bar)
         self.audio_follow.start()
+        submit(lambda: voice.backfill_voice_categories(CHARACTERS, self.store / "voice-category-cache"),
+               lambda _result, error: diagnostics.failed("语音分类同步失败", error) if error else None)
         self.preload_voices(self.state.get('character', 'marsha'))
         self.preload_interactions()
+        for slug, model in self.placed_people().items():
+            if slug != self.state.get("character"):
+                self.preload_voices(slug)
+                self.preload_interactions(slug, self.model_stem(slug, model))
 
     def resizeEvent(self, event):
         self.stage.setGeometry(self.rect())
@@ -1291,6 +1310,7 @@ class Desk(QWidget):
 
         background = dict(scene, characterHidden=True)
         background.pop("model", None)
+        background.pop("companions", None)
         if pin and overlay.ready:
             overlay.setGeometry(window.desktop_screen.geometry())
             send(overlay.view, dict(scene, overlayOnly=True))
@@ -1422,20 +1442,30 @@ class Desk(QWidget):
             "characterHidden": bool(self.state.get("character_hidden")),
             "personMode": self.person_mode,
         }
-        stem = self.current_stem()
+        people = self.placed_people()
+        primary = next(iter(people), None)
+        stem = self.model_stem(primary, people.get(primary))
         if stem and not scene["characterHidden"]:
             if not self.edit_secondary and self.framing_preview and self.framing_preview[0] == stem:
                 scene["framing"] = self.framing_preview[1]
             else:
                 scene["framing"] = self.state.get("framing", {}).get(stem, {})
-            for folder in (CHARACTERS / "l2d" / "cubism" / stem, CHARACTERS / "l2d" / "spine" / stem,
-                           CHARACTERS / "l2d" / "models" / stem):
-                manifest = folder / f"{stem}.model3.json"
-                if not manifest.is_file():
-                    manifest = folder / f"{stem}.skel"
-                if manifest.is_file():
-                    scene["model"] = QUrl.fromLocalFile(str(manifest)).toString()
-                    break
+            model = self.character_model_url(stem)
+            if model:
+                scene["model"] = model
+        companions = []
+        if not scene["characterHidden"]:
+            for slug, selection in people.items():
+                if slug == primary:
+                    continue
+                other_stem = self.model_stem(slug, selection)
+                model = self.character_model_url(other_stem) if other_stem else None
+                if model:
+                    companions.append((slug, other_stem, model))
+        scene["companions"] = self.companion_layers(companions, "framing")
+        scene["frontCompanion"] = next(
+            (slug for slug, _, _ in companions if slug == self.state.get("character")), None
+        )
         self.wallpaper_diagnostic = {
             "selected": self.state.get("wallpaper"),
             "default": str(fallback_background),
@@ -1452,6 +1482,7 @@ class Desk(QWidget):
                 wallpaper=QUrl.fromLocalFile(str(path)).toString() if path.is_file() else "",
                 bottomInset=max(0, screen.geometry().bottom()-screen.availableGeometry().bottom()),
                 framing=self.state.get("second_framing", {}).get(stem, {}))
+            secondary["companions"] = self.companion_layers(companions, "second_framing")
             if self.edit_secondary and self.framing_preview and self.framing_preview[0] == stem:
                 secondary["framing"] = self.framing_preview[1]
             if secondary["hideWallpaper"]:
@@ -1468,15 +1499,15 @@ class Desk(QWidget):
         if slug and slug != "marsha":
             submit(lambda: voice.voice_pack(slug, CHARACTERS, CHARACTERS), lambda _pack, _error: None)
 
-    def preload_interactions(self):
-        stem = self.current_stem()
+    def preload_interactions(self, slug=None, stem=None):
+        stem = stem or self.current_stem()
         if not stem or stem in self.warmed_stems:
             return
         if (CHARACTERS / "l2d" / "spine" / stem / f"{stem}.skel").is_file() or (
                 CHARACTERS / "l2d" / "models" / stem / f"{stem}.skel").is_file():
             return
         self.warmed_stems.add(stem)
-        slug = self.state.get("character", "marsha")
+        slug = slug or self.state.get("character", "marsha")
 
         def warm():
             if slug == 'voyager':
@@ -1507,22 +1538,31 @@ class Desk(QWidget):
             return {}
         return reference
 
+    def open_interaction_filters(self):
+        from interaction_panel import InteractionPanel
+        InteractionPanel.open_for(self)
+
     def interact_at(self, x, y, target=None):
         if self.person_mode != "show":
             return
         window = self.second if target is not None else self
         view = character_view(window)
-        def clicked(raw):
+
+        def clicked(raw, companion_slug=None):
             if not raw or (target is not None and (not self.second or self.second.stage is not target)):
                 return
             if character_view(window) is not view:
                 return
             request = json.loads(raw)
-            slug = self.state.get("character", "marsha")
-            stem = self.current_stem()
+            people = self.placed_people()
+            slug = companion_slug or next(iter(people), None)
+            stem = self.model_stem(slug, people.get(slug))
             if not request or not stem or not slug:
                 return
 
+            filters = self.state.get("interaction_filters", {})
+            disabled_actions = filters.get("actions", {}).get(stem, [])
+            disabled_voice = filters.get("voice_outfits", {}).get(stem, [])
             self.plugins.clicked()
             action = None
             line = None
@@ -1531,7 +1571,7 @@ class Desk(QWidget):
             if not voyager and not request["spine"]:
                 try:
                     action = uttu.interaction_motion(
-                        stem, CHARACTERS, CHARACTERS, self.last_actions.get(stem)
+                        stem, CHARACTERS, CHARACTERS, self.last_actions.get(stem), disabled=disabled_actions
                     )
                 except OSError:
                     pass
@@ -1545,13 +1585,13 @@ class Desk(QWidget):
                 allowed_scores = set()
                 for name in keys:
                     motion = self.voyager_pair_for(stem, name).get("motion", "")
-                    if uttu.VOYAGER_BODY_ACTION.fullmatch(motion) and (motions / motion).is_file():
+                    if motion not in disabled_actions and uttu.VOYAGER_BODY_ACTION.fullmatch(motion) and (motions / motion).is_file():
                         allowed_scores.add(name)
             try:
                 line = voice.choose_voice(
                     slug, stem, CHARACTERS, CHARACTERS, self.last_voices.get(stem), allow_download=False,
                     language=self.state.get("characters", {}).get(slug, {}).get("voice_language", "en"),
-                    allowed_scores=allowed_scores,
+                    allowed_scores=allowed_scores, disabled=disabled_voice,
                 )
             except (OSError, ValueError):
                 pass
@@ -1559,7 +1599,8 @@ class Desk(QWidget):
                 instrumental = bool(line and voice.voyager_instrumental(line[1]))
                 if not instrumental:
                     try:
-                        action = uttu.voyager_dialogue_motion(stem, CHARACTERS, self.last_actions.get(stem))
+                        action = uttu.voyager_dialogue_motion(stem, CHARACTERS, self.last_actions.get(stem),
+                                                             disabled=disabled_actions)
                     except OSError:
                         pass
             violin_offset = None
@@ -1584,6 +1625,11 @@ class Desk(QWidget):
                     "instrumental": instrumental,
                     "violinOffset": violin_offset,
                 }
+                disabled_expressions = filters.get("expressions", {}).get(stem, [])
+                if sound["mood"] and disabled_expressions and voice.facial_expression_disabled(
+                    stem, sound["mood"], disabled_expressions, expression_options(stem, str(CHARACTERS))
+                ):
+                    sound["mood"] = None
                 if sound["mood"] and not request["spine"]:
                     try:
                         sound["pose"] = voice.voice_expression(
@@ -1598,17 +1644,68 @@ class Desk(QWidget):
                     except (OSError, ValueError):
                         pass
             motion_url = QUrl.fromLocalFile(str(action)).toString() if action else None
-            payload = json.dumps([request["token"], motion_url, sound])
-            view.page().runJavaScript(f"window.playCharacterAction?.(...{payload})")
+            payload = json.dumps([request["token"], motion_url, sound, disabled_actions])
+            if companion_slug:
+                view.page().runJavaScript(f"window.playCompanionAction?.({json.dumps(slug)}, {payload})")
+            else:
+                view.page().runJavaScript(f"window.playCharacterAction?.(...{payload})")
+
+        def primary_clicked(raw):
+            if raw and raw != "null":
+                clicked(raw)
+                return
+            if len(self.placed_people()) < 2 or character_view(window) is not view:
+                return
+
+            def queued(identifier):
+                if not identifier:
+                    return
+
+                def poll(attempt=0):
+                    if character_view(window) is not view:
+                        return
+
+                    def result(value):
+                        if value:
+                            hit = json.loads(value)
+                            if hit and hit["slug"] in self.placed_people():
+                                clicked(json.dumps(hit["request"]), hit["slug"])
+                        elif attempt < 8:
+                            QTimer.singleShot(20, self, lambda: poll(attempt + 1))
+
+                    view.page().runJavaScript(f"window.takeCompanionClick?.({int(identifier)})", result)
+
+                poll()
+
+            view.page().runJavaScript(f"window.queueCompanionClick?.({x}, {y})", queued)
 
         script = f"JSON.stringify(window.clickCharacter?.({x}, {y}) ?? null)"
-        view.page().runJavaScript(script, clicked)
+        view.page().runJavaScript(script, primary_clicked)
 
-    def current_stem(self):
-        character = self.state.get("character", "marsha")
-        selected = self.state.get("model")
+    @staticmethod
+    def model_stem(character, selected):
         stem = MODELS[selected][1] if character == "marsha" and selected in MODELS else selected
         return stem if character and isinstance(stem, str) and stem.isdigit() else None
+
+    def current_stem(self):
+        return self.model_stem(self.state.get("character", "marsha"), self.state.get("model"))
+
+    def companion_layers(self, companions, framing_key):
+        framing = self.state.get(framing_key, {})
+        preview = self.framing_preview if self.edit_secondary == (framing_key == "second_framing") else None
+        return [{"slug": slug, "model": model,
+                 "framing": preview[1] if preview and preview[0] == stem else framing.get(stem, {})}
+                for slug, stem, model in companions]
+
+    @staticmethod
+    def character_model_url(stem):
+        for kind in ("cubism", "spine", "models"):
+            folder = CHARACTERS / "l2d" / kind / stem
+            for suffix in (".model3.json", ".skel"):
+                path = folder / (stem + suffix)
+                if path.is_file():
+                    return QUrl.fromLocalFile(str(path)).toString()
+        return None
 
     def adjust_framing(self):
         stem = self.current_stem()
@@ -1709,7 +1806,9 @@ class Desk(QWidget):
         if self.person_mode != "show":
             self.last_audio_mouth = None
             return
-        stem = self.current_stem()
+        people = self.placed_people()
+        primary = next(iter(people), None)
+        stem = self.model_stem(primary, people.get(primary))
         choice = self.audio_follow.config["mouths"].get(stem, "")
         mouth = mouth_options(stem, str(CHARACTERS)).get(choice, ("", {}))[1]
         face_choice = self.audio_follow.config["expressions"].get(stem, "")
@@ -1799,7 +1898,114 @@ class Desk(QWidget):
     def choose_character(self):
         ResourceLibrary(self, people=True).exec()
 
+    def placed_people(self):
+        state = self.state
+        current = state.get("character", "marsha")
+        old = state.get("companion_character")
+        order = list(state.get("placed_people", {}))
+        models = dict(state.get("placed_people", {}))
+        if old:
+            models[old] = state.get("companion_model")
+            if state.get("editing_added_character", state.get("primary_on_right", False)):
+                order.extend((old, current))
+        order.extend((current, old))
+        models[current] = state.get("model")
+        return {slug: models[slug] for slug in order if slug}
+
+    def enforce_placement_limit(self):
+        people = self.placed_people()
+        if len(people) <= self.max_placed_people:
+            return
+        kept = dict(list(people.items())[:self.max_placed_people])
+        if self.state.get("character", "marsha") not in kept:
+            slug = next(iter(kept))
+            self.state.update(character=slug, model=kept[slug])
+        self.save_placed_people(kept)
+
+    def save_placed_people(self, people):
+        self.state["placed_people"] = people
+        for key in ("companion_character", "companion_model", "primary_on_right",
+                    "editing_added_character", "added_character_offset"):
+            self.state.pop(key, None)
+
+    def use_companion(self, slug):
+        people = self.placed_people()
+        record = self.state.get("characters", {}).get(slug, {})
+        model = record.get("default")
+        if not model or slug in people or len(people) >= self.max_placed_people:
+            return
+        people[slug] = model
+        self.save_placed_people(people)
+        self.state["character_hidden"] = False
+        self.save_scene()
+        self.preload_voices(slug)
+        self.preload_interactions(slug, self.model_stem(slug, model))
+        if self.drawer.isVisible():
+            self.populate_drawer()
+            self.position_menu()
+
+    def remove_placed_person(self, slug):
+        people = self.placed_people()
+        if slug not in people or len(people) <= 1:
+            return
+        del people[slug]
+        self.save_placed_people(people)
+        if slug == self.state.get("character"):
+            self.variant_request = None
+            next_slug = next(iter(people))
+            self.state.update(character=next_slug, model=people[next_slug])
+            self.preload_interactions()
+        self.save_scene()
+        if self.drawer.isVisible():
+            self.populate_drawer()
+            self.position_menu()
+
+    def switch_edit_character(self, slug):
+        people = self.placed_people()
+        current = self.state.get("character", "marsha")
+        if slug not in people or slug == current:
+            return
+        self.variant_request = None
+        self.save_placed_people(people)
+        self.state.update(character=slug, model=people[slug])
+        front = None if slug == next(iter(people)) else slug
+        script = f"window.setFrontCompanion?.({json.dumps(front)})"
+        for window in (self, self.second):
+            if window is None:
+                continue
+            window.stage.page().runJavaScript(script)
+            overlay = getattr(window, "character_overlay", None)
+            if overlay and overlay.ready:
+                overlay.view.page().runJavaScript(script)
+        self.preload_interactions()
+        if self.drawer.isVisible():
+            self.populate_drawer(reset_scroll=True)
+            self.position_menu()
+
+    def eventFilter(self, watched, event):
+        if watched in getattr(self, "drawer_character_widgets", ()) and event.type() == QEvent.Type.Wheel:
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            people = list(self.placed_people())
+            current = self.state.get("character", "marsha")
+            if delta and current in people and len(people) > 1:
+                index = (people.index(current) + (-1 if delta > 0 else 1)) % len(people)
+                self.switch_edit_character(people[index])
+            return True
+        return super().eventFilter(watched, event)
+
     def use_character(self, slug, *, show=True):
+        current = self.state.get("character", "marsha")
+        people = self.placed_people()
+        if slug and slug != current and slug in people:
+            self.state["character_hidden"] = not show
+            self.switch_edit_character(slug)
+            self.save_scene()
+            return
+
+        if current != slug:
+            self.save_placed_people({slug if key == current else key: model
+                                     for key, model in people.items()
+                                     if key != current or slug})
         self.state["character_hidden"] = not show
         self.state["character"] = slug
         if slug == "marsha":
@@ -1820,20 +2026,53 @@ class Desk(QWidget):
             self.populate_drawer()
             self.position_menu()
 
-    def populate_drawer(self):
+    def populate_drawer(self, *, reset_scroll=False):
         self.variant_rows = {}
         scrollbar = self.drawer_scroll.verticalScrollBar()
-        previous_scroll = scrollbar.value()
+        previous_scroll = 0 if reset_scroll else scrollbar.value()
         while self.drawer_layout.count():
-            self.drawer_layout.takeAt(0).widget().deleteLater()
+            widget = self.drawer_layout.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
         self.drawer_status.hide()
         selected = self.state.get("model")
         character = self.state.get("character", "marsha")
+        tab_order = self.placed_people()
+        self.drawer_character_widgets = {self.drawer_character_bar}
+        while self.drawer_character_row.count():
+            widget = self.drawer_character_row.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
+        self.drawer_character_bar.setVisible(len(tab_order) > 1)
+        if len(tab_order) > 1:
+            from audio_settings import settings_tab
+            for slug in tab_order:
+                record = self.state.get("characters", {}).get(slug, {})
+                label = record.get("title") or ("玛尔莎" if slug == "marsha" else slug)
+                tab = settings_tab(label)
+                tab.setStyleSheet(tab.styleSheet().replace("font-size:15px; font-weight:500",
+                                                           "font-size:14px; font-weight:400"))
+                tab.setMinimumWidth(0)
+                tab.setToolTip(label)
+                tab.setAccessibleName(label)
+                tab.setStyleSheet(tab.styleSheet().replace("7px 16px", "7px 4px"))
+                width = (DRAWER_WIDTH - 18) // len(tab_order) - 10
+                tab.setText(tab.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, width))
+                tab.setChecked(slug == character)
+                def select_person(_checked=False, target=slug, button=tab):
+                    button.setChecked(True)
+                    self.switch_edit_character(target)
+
+                tab.clicked.connect(select_person)
+                self.drawer_character_widgets.add(tab)
+                tab.installEventFilter(self)
+                self.drawer_character_row.addWidget(tab, 1)
         self.drawer_scroll.setVisible(bool(selected and character))
         self.drawer_adjust.setVisible(bool(selected and character))
         if not selected or not character:
             self.drawer_status.setText("请先选择人物")
             self.drawer_status.show()
+            self.drawer.setFixedHeight(self.drawer_status.sizeHint().height())
             return
         if character == "marsha":
             variants = [(name, name, model[1]) for name, model in MODELS.items()]
@@ -1847,7 +2086,8 @@ class Desk(QWidget):
                         for name, ident in record["variants"]]
         max_rows = min(6, max(1, (self.desktop_screen.availableGeometry().height() - 195)
                                // VARIANT_HEIGHT))
-        self.drawer_scroll.setFixedHeight(min(max_rows, max(1, len(variants))) * VARIANT_HEIGHT)
+        visible_rows = min(max_rows, max(1, len(variants)))
+        self.drawer_scroll.setFixedHeight(visible_rows * VARIANT_HEIGHT)
         for name, ident, stem in variants:
             button = QPushButton(name)
             button.setObjectName("variantRow")
@@ -1863,6 +2103,8 @@ class Desk(QWidget):
             )
             self.drawer_layout.addWidget(button)
         self.drawer_layout.activate()
+        tab_height = self.drawer_character_bar.height() if len(tab_order) > 1 else 0
+        self.drawer.setFixedHeight(tab_height + self.drawer_scroll.height() + self.drawer_adjust.height())
         scrollbar.setValue(previous_scroll)
 
     def load_variant_icon(self, stem, button):

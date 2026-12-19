@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import re
 from urllib.error import HTTPError
 
@@ -57,6 +58,72 @@ def variant_present(stem, assets):
     ))
 
 
+def check_interaction_compatibility(stem, model, cache, assets, moods):
+    warnings = []
+    if model.suffix == ".skel":
+        data = model.read_bytes()
+        alias = {"526501": b"bq_zb", "527801": b"bone36"}.get(stem)
+        if not re.search(rb"(?i)(?:mouth|jaw|bq_zb)", data) and (not alias or alias not in data):
+            warnings.append("Spine 未找到已知口部控制，需试听确认")
+        return warnings
+
+    manifest = json.loads(model.read_bytes())
+    moc = model.parent / uttu.resource_path(manifest["FileReferences"]["Moc"])
+    data = moc.read_bytes()
+    configured = {ident for group in manifest.get("Groups", ()) if group.get("Name") == "LipSync"
+                  for ident in group.get("Ids", ()) if isinstance(ident, str)}
+
+    def has_parameter(ident):
+        return ident.encode("utf-8") + b"\0" in data
+
+    actual = {ident for ident in configured if has_parameter(ident)}
+    if configured - actual:
+        warnings.append("口型声明引用了模型中不存在的参数：" + "、".join(sorted(configured - actual)))
+    if not actual:
+        candidates = set(re.findall(rb"ParamMouthOpenY[0-9]*\x00", data))
+        if candidates:
+            actual = {item[:-1].decode("ascii") for item in candidates}
+        else:
+            warnings.append("未找到可驱动的 Cubism 口型参数")
+    if re.fullmatch(r"31170[1-5]", stem):
+        auxiliary = "Param83" if stem == "311704" else "Param41"
+        if not has_parameter(auxiliary):
+            warnings.append(f"缺少造型适配所需的张嘴参数 {auxiliary}")
+        else:
+            actual.add(auxiliary)
+
+    catalog = cache / "l2d" / "interactions" / stem / "catalog.json"
+    if catalog.is_file():
+        refs = json.loads(catalog.read_bytes()).get("FileReferences", {}).get("Expressions", ())
+        for entry in refs:
+            relative = uttu.resource_path(entry["File"])
+            file = catalog.parent / relative
+            if not file.is_file():
+                warnings.append(f"表情文件缺失：{relative.name}")
+                continue
+            try:
+                channels = voice.read_face(file)
+                ids = {row["Id"] for row in channels}
+            except (OSError, ValueError, KeyError, TypeError):
+                warnings.append(f"表情文件无法读取：{relative.name}")
+                continue
+            if ids and ids <= actual:
+                warnings.append(f"表情仅包含口型参数：{relative.name}，会由语音口型接管")
+            elif any(not has_parameter(ident) for ident in ids):
+                warnings.append(f"表情包含模型中不存在的参数：{relative.name}")
+
+    for mood in sorted(moods):
+        try:
+            face = voice.facial_expression(stem, mood, cache, assets, allow_download=False)
+            pose = voice.voice_expression(stem, mood, cache, assets, allow_download=False)
+        except (OSError, ValueError, KeyError, TypeError):
+            warnings.append(f"语音表情 {mood} 无法读取")
+            continue
+        if not face and not pose:
+            warnings.append(f"语音表情 {mood} 未匹配到此造型的文件")
+    return warnings
+
+
 def install_character(slug, cache, assets, report):
     with pack_gate:
         lock = pack_locks.setdefault(slug, Lock())
@@ -73,6 +140,7 @@ def download_character(slug, cache, assets, report):
     failed = []
     unavailable = []
     missing_files = 0
+    installed_models = {}
 
     def install_variant(row):
         title, stem = row
@@ -95,7 +163,7 @@ def download_character(slug, cache, assets, report):
             except OSError:
                 # The drawer can fall back to the character's generic portrait.
                 pass
-        return row, True, False, bool(failed_files), unavailable_files
+        return row, model, False, bool(failed_files), unavailable_files
 
     with ThreadPoolExecutor(max_workers=min(4, len(variants) + 1)) as workers:
         voice_job = workers.submit(voice.voice_pack, slug, cache, assets)
@@ -107,6 +175,7 @@ def download_character(slug, cache, assets, report):
             missing_files += not_hosted
             if exists:
                 ready.append(row)
+                installed_models[row[1]] = exists
             if unavailable_model:
                 unavailable.append(row[0])
             elif not exists or missing:
@@ -124,6 +193,17 @@ def download_character(slug, cache, assets, report):
 
     if not ready:
         raise ValueError("没有安装成功的造型。已下载的文件会保留，可以重试。")
+    report("正在核对口型与表情兼容性…")
+    moods = {mood for _, text, _ in voices if (mood := voice.voice_mood(slug, text, assets))}
+    compatibility = {}
+    for _, stem in ready:
+        try:
+            compatibility[stem] = check_interaction_compatibility(
+                stem, installed_models[stem], cache, assets, moods
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            compatibility[stem] = ["造型文件无法完成口型与表情检查"]
+
     return {
         "variants": ready,
         "resource_stems": [stem for _, stem in variants],
@@ -135,6 +215,7 @@ def download_character(slug, cache, assets, report):
             "failed": failed,
             "unavailable": unavailable,
             "missing_files": missing_files,
+            "interaction_compatibility": compatibility,
         },
     }
 

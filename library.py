@@ -199,6 +199,7 @@ class PanelDialog(QDialog):
         heading.setObjectName("panelTitle")
         heading.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         bar_layout.addWidget(heading, 1)
+        self.title_layout = bar_layout
         close = QPushButton("×")
         close.setObjectName("panelClose")
         close.setFixedSize(44, 42)
@@ -214,6 +215,33 @@ class PanelDialog(QDialog):
             grip = QSizeGrip(self)
             grip.setFixedSize(14, 14)
             outer.addWidget(grip, 0, Qt.AlignmentFlag.AlignRight)
+
+
+class PlacementBadge(QWidget):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.checked = False
+        self.setGeometry(94, 10, 18, 18)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QColor("#e98d59" if self.checked else "#d3b69d"))
+            painter.setBrush(QColor(29, 25, 22, 224))
+            painter.drawRoundedRect(QRectF(1, 1, 16, 16), 3, 3)
+            if self.checked:
+                mark = QPainterPath()
+                mark.moveTo(5, 9)
+                mark.lineTo(8, 12)
+                mark.lineTo(13, 6)
+                pen = painter.pen()
+                pen.setWidthF(1.6)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(mark)
 
 
 class ResourceCard(QToolButton):
@@ -303,6 +331,7 @@ class ResourceLibrary(PanelDialog):
         super().__init__(desk, "人物档案" if people else "背景剪贴簿", resizable=True)
         self.desk = desk
         self.people = people
+        self.adding_companion = False
         self.generation = 0
         self.busy = False
         self.downloading_key = None
@@ -349,16 +378,24 @@ class ResourceLibrary(PanelDialog):
             self.online = QPushButton("浏览 UTTU")
             self.online.clicked.connect(self.load_catalog)
             controls.addWidget(self.online)
-            self.visibility = QPushButton()
-            self.visibility.clicked.connect(self.toggle_character_visibility)
+            self.management = WallpaperSource()
+            self.management.addItem("人物管理")
+            self.management.setFixedWidth(106)
+            self.management.requested.connect(self.toggle_management)
+            controls.addWidget(self.management)
+            for command in ("visibility", "pin", "companion"):
+                self.management.addItem("", command)
+            drawer = self.management_drawer = QListView(self)
+            drawer.parent_combo = self.management
+            drawer.setStyleSheet(self.management.styleSheet())
+            drawer.setModel(self.management.model())
+            drawer.setItemDelegate(ResourceGroupDelegate(drawer))
+            drawer.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            drawer.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            drawer.setSelectionMode(QListView.SelectionMode.NoSelection)
+            drawer.clicked.connect(self.select_management_item)
+            drawer.hide()
             self.update_visibility_button()
-            controls.addWidget(self.visibility)
-            self.pin = QPushButton()
-            self.pin.setCheckable(True)
-            self.pin.setChecked(bool(desk.state.get("character_topmost")))
-            self.pin.setText("取消置顶" if self.pin.isChecked() else "置顶人物")
-            self.pin.clicked.connect(self.toggle_topmost)
-            controls.addWidget(self.pin)
         layout.addLayout(controls)
         self.status = QLabel()
         self.status.setObjectName("panelStatus")
@@ -615,6 +652,8 @@ class ResourceLibrary(PanelDialog):
             card.setIconSize(QSize(108, 108) if self.people else QSize(208, 116))
             if self.people:
                 card.setFixedSize(124, 145)
+                if self.adding_companion and not group:
+                    card.placement_badge = PlacementBadge(card)
             card.clicked.connect(partial(self.activate, item, item_group))
             if not self.people:
                 card.setObjectName("wallpaperTile")
@@ -647,6 +686,8 @@ class ResourceLibrary(PanelDialog):
                     card.setIcon(QIcon(str(local)))
                 else:
                     self.pending_thumbnails.append((card, thumb))
+        if self.people and self.adding_companion and not group:
+            self.refresh_placement_checks()
         self.grid.activate()
         self.scroll.verticalScrollBar().setValue(0)
         self.schedule_thumbnails()
@@ -694,8 +735,7 @@ class ResourceLibrary(PanelDialog):
             result.setdefault("thumb", record.get("thumb") or thumb)
             result["voice_language"] = record.get("voice_language", "en")
             self.desk.state.setdefault("characters", {})[slug] = result
-            if current and self.desk.state.get("character") == slug:
-                self.desk.save_scene()
+            self.desk.save_scene()
             self.render()
             after_stems = set(result.get("resource_stems", ())) | {
                 stem for _, stem in result.get("variants", ())
@@ -716,6 +756,9 @@ class ResourceLibrary(PanelDialog):
             )
             if complete:
                 notes.insert(0, "已是最新")
+            issues = sum(bool(items) for items in pack.get("interaction_compatibility", {}).values())
+            if issues:
+                notes.append(f"{issues} 套造型有口型或表情提示，详见运行报告")
             self.status.setText(f"「{title}」" + " · ".join(notes))
 
         self.run_task(verify, verified, f"正在对照网页检查「{title}」…", card_key=slug)
@@ -789,6 +832,7 @@ class ResourceLibrary(PanelDialog):
             diagnostics.event("删除人物", slug)
             del records[slug]
             desk.warmed_stems.difference_update(stems - shared)
+            desk.remove_placed_person(slug)
             if desk.state.get("character") == slug:
                 desk.use_character(next(iter(records), None), show=not desk.state.get("character_hidden"))
             else:
@@ -908,20 +952,58 @@ class ResourceLibrary(PanelDialog):
         self.desk.save_scene()
         self.render()
 
+    def placement_characters(self):
+        people = self.desk.placed_people()
+        original = next(iter(people), None)
+        return original, set(people) - {original}
+
+    def refresh_placement_checks(self):
+        original, placed = self.placement_characters()
+        for index in range(self.grid.count()):
+            card = self.grid.itemAt(index).widget()
+            card.placement_badge.setVisible(card.key != original)
+            card.placement_badge.checked = card.key in placed
+            card.placement_badge.update()
+
+    def apply_placement(self, slug):
+        original, placed = self.placement_characters()
+        if slug in placed:
+            self.desk.remove_placed_person(slug)
+        elif slug != original and len(placed) + 1 < self.desk.max_placed_people:
+            self.desk.use_companion(slug)
+        self.refresh_placement_checks()
+
     def activate(self, item, group, _checked=False):
         title, key, thumb = item
         if self.people:
             if self.busy:
                 return
+            placing = self.adding_companion and not group
+            if placing:
+                original, placed = self.placement_characters()
+                if key == original:
+                    return
+                if key in placed:
+                    self.apply_placement(key)
+                    return
+                if len(placed) + 1 >= self.desk.max_placed_people:
+                    self.status.setText(f"桌面最多可放置 {self.desk.max_placed_people} 名人物。")
+                    return
             record = self.desk.state.get("characters", {}).get(key)
             if record and character_assets.variant_present(
                 record.get("default"), self.desk.character_assets
             ):
+                if placing:
+                    self.apply_placement(key)
+                    return
+                if self.adding_companion:
+                    self.status.setText("已下载。请在本地资源中勾选放置。")
+                    return
                 self.desk.use_character(key)
-                self.accept()
+                self.update_visibility_button()
                 return
 
-            self.install_person(title, key, thumb)
+            self.install_person(title, key, thumb, catalog=bool(group))
         elif group:
             self.run_task(partial(uttu.wallpaper, item, group, self.desk.backgrounds),
                           self.desk.apply_wallpaper, "正在下载原图…", card_key=key)
@@ -933,7 +1015,7 @@ class ResourceLibrary(PanelDialog):
         if self.busy and self.isVisible():
             self.status.setText(message)
 
-    def install_person(self, title, slug, thumb):
+    def install_person(self, title, slug, thumb, *, catalog=False):
         selected = self.desk.current_stem() if self.desk.state.get("character", "marsha") == slug else None
 
         def install():
@@ -950,6 +1032,15 @@ class ResourceLibrary(PanelDialog):
             if not self.isVisible():
                 self.desk.save_scene()
                 return
+            if self.adding_companion and (catalog or self.group.currentData()):
+                self.desk.save_scene()
+                self.status.setText("已下载。请在本地资源中勾选放置。")
+                return
+            if self.adding_companion:
+                if slug not in self.placement_characters()[1]:
+                    self.apply_placement(slug)
+                self.status.setText("点击人物头像勾选放置或取消放置。")
+                return
             if selected and slug != "marsha":
                 self.desk.save_scene()
             else:
@@ -964,11 +1055,12 @@ class ResourceLibrary(PanelDialog):
             if pack["unavailable"] or pack["missing_files"]:
                 count = len(pack["unavailable"]) + pack["missing_files"]
                 notes.append(f"来源站缺少 {count} 项")
+            issues = sum(bool(items) for items in pack.get("interaction_compatibility", {}).values())
+            if issues:
+                notes.append(f"{issues} 套造型有口型或表情提示，详见运行报告")
             if not pack["complete"]:
                 notes.append("可在本地资源中右键「检查完整性」补齐")
             self.status.setText(" · ".join(notes))
-            if pack["complete"] and not pack["unavailable"] and not pack["missing_files"]:
-                self.accept()
 
         self.run_task(install, installed, "正在下载造型、动作、表情和英文语音…",
                       card_key=slug, finish_when_hidden=True)
@@ -990,12 +1082,60 @@ class ResourceLibrary(PanelDialog):
     def update_visibility_button(self):
         state = self.desk.state
         shown = bool(self.desk.current_stem()) and not state.get("character_hidden")
-        self.visibility.setText("隐藏人物" if shown else "显示人物")
-        self.visibility.setEnabled(shown or bool(state.get("characters")))
+        menu = self.management
+        menu.setItemText(1, "隐藏人物" if shown else "显示人物")
+        menu.model().item(1).setEnabled(shown or bool(state.get("characters")))
+        menu.setItemText(2, "取消置顶" if state.get("character_topmost") else "置顶人物")
+        menu.setItemText(3, "完成放置" if self.adding_companion else "放置人物")
+        menu.model().item(3).setEnabled(bool(self.desk.current_stem()))
+
+    def select_management_item(self, index):
+        command = self.management.itemData(index.row())
+        if command:
+            self.manage_character(command)
+
+    def position_management(self):
+        drawer = self.management_drawer
+        height = sum(drawer.sizeHintForRow(row) for row in range(self.management.count()))
+        drawer.setFixedSize(self.management.width(), height)
+        position = self.management.mapTo(self, self.management.rect().bottomLeft())
+        drawer.move(position)
+        drawer.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "management_drawer") and self.management_drawer.isVisible():
+            QTimer.singleShot(0, self, self.position_management)
+
+    def toggle_management(self):
+        if self.management_drawer.isVisible():
+            self.management_drawer.hide()
+        else:
+            self.management_drawer.show()
+            self.position_management()
+
+    def manage_character(self, command, _checked=False):
+        if command == "visibility":
+            self.toggle_character_visibility()
+        elif command == "pin":
+            self.toggle_topmost(not bool(self.desk.state.get("character_topmost")))
+        elif command == "companion":
+            self.choose_companion()
+        self.update_visibility_button()
+        if command == "companion" and not self.adding_companion:
+            self.management_drawer.hide()
+        else:
+            self.position_management()
+
+    def choose_companion(self):
+        if self.busy:
+            return
+        self.adding_companion = not self.adding_companion
+        self.status.setText("点击人物头像勾选放置或取消放置。" if self.adding_companion else "")
+        self.render()
 
     def toggle_topmost(self, checked):
         self.desk.display_option("character_topmost", checked)
-        self.pin.setText("取消置顶" if checked else "置顶人物")
 
     def toggle_character_visibility(self):
         if self.busy:

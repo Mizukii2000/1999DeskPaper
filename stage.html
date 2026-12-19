@@ -438,15 +438,26 @@ function desktopVoiceLevel() {
 
 // UTTU hides these Cubism rig markers after each update. Their white
 // placeholder textures otherwise appear above the finished character art.
-function hideRigMarkers(model) {
+function hideRigMarkers(model, url) {
     const internal = model.internalModel;
     const core = internal.coreModel;
     const indices = Array.from(core.getDrawableIds()).flatMap((id, index) => /bone/i.test(id) ? [index] : []);
     const update = internal.update.bind(internal);
     const configured = internal.settings.getLipSyncParameters() || [];
-    const lipIds = configured.length ? configured : ['ParamMouthOpenY'];
     const indicesByName = Array.from(core._model.parameters.ids);
-    const lips = lipIds.map(name => indicesByName.indexOf(name)).filter(index => index >= 0);
+    const kiperina = /(?:^|\/)31170[1-5]\.model3\.json$/i.test(url);
+    model.useVoiceEnvelope = kiperina;
+    // These channels appear alongside MouthOpenY2 in the authored t_idle motion.
+    const alternateOutfit = url.endsWith('/311704.model3.json');
+    const jaw = kiperina ? indicesByName.indexOf(alternateOutfit ? 'Param83' : 'Param41') : -1;
+    // Pair the channel values from one authored open syllable in each t_idle rig.
+    const openWidth = alternateOutfit ? 0.531 : 1;
+    const openHeight = alternateOutfit ? 15 : 9.761;
+    const lipIds = kiperina ? ['ParamMouthOpenY2'] : configured;
+    let lips = lipIds.map(name => indicesByName.indexOf(name)).filter(index => index >= 0);
+    if (!lips.length) {
+        lips = indicesByName.flatMap((name, index) => /^ParamMouthOpenY\d*$/i.test(name) ? [index] : []);
+    }
     internal.on('beforeModelUpdate', () => {
         paintVoiceFace(model, core);
         if ((speech?.model === model || desktopVoice.active) && !speech?.instrumental) {
@@ -461,7 +472,22 @@ function hideRigMarkers(model) {
                 }
             }
             const weight = speech?.model === model && !speech.startedSpeaking ? 1 : 0.85;
-            for (const index of lips) core.setParameterValueByIndex(index, level, weight);
+            const opening = kiperina && speech?.model === model
+                ? voiceEnvelopeOpening(speech) : kiperina ? Math.min(1, level * 2.5) : level;
+            const mouthWidth = kiperina && speech?.model === model ? opening * openWidth : opening;
+            for (const index of lips) core.setParameterValueByIndex(index, mouthWidth, kiperina ? 1 : weight);
+            if (jaw >= 0 && speech?.model === model) {
+                core.setParameterValueByIndex(jaw, opening * openHeight);
+            }
+            const probe = speech?.mouthProbe;
+            if (probe && speech.model === model) {
+                probe.frames++;
+                probe.requested = Math.max(probe.requested, opening);
+                if (jaw >= 0) probe.jaw = Math.max(probe.jaw || 0, core._model.parameters.values[jaw]);
+                for (const index of lips) {
+                    probe.applied = Math.max(probe.applied, core._model.parameters.values[index]);
+                }
+            }
         }
         if (speech?.model !== model) {
             applyReadingFace(core, indicesByName, lips, desktopVoice.face);
@@ -659,16 +685,25 @@ function showActionNotice(text) {
     }, 3000);
 }
 
-function spineAction(scene) {
+function spineInteractionPool(scene) {
     const { player, idle } = scene;
-    const state = player.animationState;
-    if (state.getCurrent(0)?.animation !== idle) return;
     const eligible = player.skeleton.data.animations.filter(clip =>
         clip !== idle && clip.duration > 0.1 && !/^(?:t_|fx_|ui_)/i.test(clip.name) &&
         !/(?:^|_)(?:idle|loop|start|end|enter|exit|transition)(?:$|_)|\d$/i.test(clip.name)
     );
     const body = eligible.filter(clip => /^b_/i.test(clip.name));
-    const pool = body.length ? body : eligible;
+    return body.length ? body : eligible;
+}
+
+window.interactionSpineNames = () => spineScene && activeModelUrl === desired
+    ? spineInteractionPool(spineScene).map(clip => clip.name) : [];
+
+function spineAction(scene, disabled) {
+    const { player, idle } = scene;
+    const state = player.animationState;
+    if (state.getCurrent(0)?.animation !== idle) return;
+    const pool = spineInteractionPool(scene).filter(clip => !disabled.includes(clip.name));
+    if (!pool.length) return;
     const alternate = pool.filter(clip => clip.name !== scene.lastAction);
     const options = alternate.length ? alternate : pool;
     const action = options[Math.floor(Math.random() * options.length)];
@@ -893,6 +928,43 @@ function stopVoiceFace(line) {
     }
 }
 
+function buildVoiceEnvelope(buffer) {
+    const channel = buffer.getChannelData(0);
+    const windowSize = Math.max(1, Math.round(buffer.sampleRate * 0.025));
+    const levels = [];
+    let peak = 0;
+    for (let start = 0; start < channel.length; start += windowSize) {
+        const end = Math.min(start + windowSize, channel.length);
+        let energy = 0;
+        for (let i = start; i < end; i++) energy += channel[i] * channel[i];
+        const rms = Math.sqrt(energy / (end - start));
+        levels.push(rms);
+        peak = Math.max(peak, rms);
+    }
+    return { levels, peak, step: windowSize / buffer.sampleRate };
+}
+
+function voiceEnvelopeOpening(line) {
+    const envelope = line.envelope;
+    const elapsed = audioContext.currentTime - line.startedAt;
+    if (!envelope?.peak || elapsed < 0) return 0;
+    const position = (elapsed * line.playbackRate + line.skip) / envelope.step;
+    const frame = Math.floor(position);
+    const fraction = position - frame;
+    const first = envelope.levels[frame] || 0;
+    const next = envelope.levels[frame + 1] || 0;
+    const rms = first + (next - first) * fraction;
+    const level = Math.max(0, Math.min(1, (rms / envelope.peak - 0.06) * 1.8));
+    const target = level * level * (3 - 2 * level);
+    const time = audioContext.currentTime;
+    const delta = time - (line.lastMouthTime ?? time);
+    const previous = line.mouthOpening || 0;
+    const response = target > previous ? 0.035 : 0.075;
+    line.mouthOpening = previous + (target - previous) * (1 - Math.exp(-delta / response));
+    line.lastMouthTime = time;
+    return line.mouthOpening;
+}
+
 function beginSpeech(prepared, model, spineModel, playbackRate = 1) {
     if (!prepared) return;
     const source = audioContext.createBufferSource();
@@ -903,7 +975,7 @@ function beginSpeech(prepared, model, spineModel, playbackRate = 1) {
     source.connect(analyser);
     analyser.connect(audioContext.destination);
     const line = {
-        source, analyser, model, spine: spineModel, instrumental: prepared.instrumental,
+        source, analyser, model, spine: spineModel, instrumental: prepared.instrumental, preview: prepared.preview,
         samples: new Float32Array(analyser.fftSize), level: 0,
     };
     speech = line;
@@ -917,6 +989,12 @@ function beginSpeech(prepared, model, spineModel, playbackRate = 1) {
             endSpeech();
         }
     };
+    if (model?.useVoiceEnvelope && !line.instrumental) {
+        line.envelope = buildVoiceEnvelope(prepared.buffer);
+        line.mouthProbe = { frames: 0, requested: 0, applied: 0 };
+        line.playbackRate = playbackRate;
+        line.skip = skip;
+    }
     line.startedAt = audioContext.currentTime + Math.max(0, offset);
     source.start(line.startedAt, skip);
     logRuntimeEvent('互动语音已提交播放（Web Audio：' + audioContext.state + '）');
@@ -934,12 +1012,22 @@ function endSpeech() {
     bubble.hidden = true;
     bubble.replaceChildren();
     if (!line) return;
+    if (line.mouthProbe) {
+        const { frames, requested, applied } = line.mouthProbe;
+        const modelName = (activeModelUrl || '').split('/').at(-1);
+        const diagnostic = `口型采样 ${modelName} | 帧数 ${frames} | 语音峰值 ${line.envelope.peak.toFixed(3)} | 请求 ${requested.toFixed(2)} | 写入 ${applied.toFixed(2)} | 张嘴辅助 ${(line.mouthProbe.jaw || 0).toFixed(2)}`;
+        logRuntimeEvent(diagnostic);
+        if (window !== parent) {
+            parent.postMessage({ channel: companionChannel, type: 'mouthProbe', value: diagnostic }, '*');
+        }
+    }
     stopVoiceFace(line);
     cancelAnimationFrame(line.captionFrame);
     line.source.onended = null;
     try { line.source.stop(); } catch {}
     line.source.disconnect();
     line.analyser.disconnect();
+    if (line.preview) applyPersonMode();
 }
 
 function voiceLevel() {
@@ -982,7 +1070,20 @@ function animateSpineMouth(player) {
     mouth.scaleY = original;
 }
 
-window.clickCharacter = function (x, y) {
+function interactionBusy() {
+    if (pendingAction || speech) return true;
+    if (spineScene) {
+        const animation = spineScene.player.animationState.getCurrent(0)?.animation;
+        return Boolean(animation && animation !== spineScene.idle);
+    }
+    const group = current?.internalModel.motionManager.state.currentGroup;
+    return Boolean(group && group !== 'Idle');
+}
+
+let companionInteraction;
+let interactionSequence = 0;
+window.clickCharacter = function (x, y, probe = false) {
+    if (companionInteraction) return;
     if (personMode !== "show") return;
     if (!activeModelUrl || activeModelUrl !== desired || pendingAction || speech) return;
     if (spineScene) {
@@ -993,6 +1094,7 @@ window.clickCharacter = function (x, y) {
         const manager = current.internalModel.motionManager;
         if (manager.state.currentGroup && manager.state.currentGroup !== 'Idle') return;
     }
+    if (probe) return { spine: Boolean(spineScene), x, y };
     logRuntimeEvent('角色点击已命中');
     const token = ++actionToken;
     pendingAction = { token, model: current, spine: spineScene };
@@ -1017,7 +1119,66 @@ async function prepareCubismAction(model, url) {
     return { group, duration: clip.getDuration() };
 }
 
-window.playCharacterAction = async function (token, url, line) {
+let actionPreviewRequest = 0;
+let actionPreviewTimer = null;
+
+window.stopInteractionActionPreview = function () {
+    actionPreviewRequest++;
+    if (actionPreviewTimer === null) return;
+    clearTimeout(actionPreviewTimer);
+    actionPreviewTimer = null;
+    applyPersonMode();
+};
+
+window.previewInteractionAction = async function (name, url) {
+    if (!activeModelUrl || activeModelUrl !== desired) return;
+    const token = ++actionPreviewRequest;
+    const model = current, spine = spineScene;
+    let action;
+    let clip;
+    try {
+        if (model && url) action = await prepareCubismAction(model, url);
+        else if (spine) clip = spineInteractionPool(spine).find(item => item.name === name);
+        if (token !== actionPreviewRequest || model !== current || spine !== spineScene || (!action && !clip)) return;
+        window.stopInteractionVoicePreview();
+        endSpeech();
+        pendingAction = undefined;
+        clearTimeout(actionPreviewTimer);
+        const duration = action ? action.duration : clip.duration;
+        actionPreviewTimer = setTimeout(window.stopInteractionActionPreview, Math.max(100, duration * 1000 + 150));
+        applyPersonMode();
+        if (action) {
+            await model.motion(action.group, 0, PIXI.live2d.MotionPriority.FORCE);
+        } else {
+            spine.player.animationState.setAnimation(0, clip.name, false);
+            if (spine.idle) spine.player.animationState.addAnimation(0, spine.idle.name, true, 0);
+        }
+    } catch (error) {
+        if (token === actionPreviewRequest) window.stopInteractionActionPreview();
+        console.warn('Action preview', error);
+    }
+};
+
+let voicePreviewRequest = 0;
+window.stopInteractionVoicePreview = function () {
+    voicePreviewRequest++;
+    if (speech?.preview) endSpeech();
+};
+
+window.previewInteractionVoice = async function (line) {
+    if (!activeModelUrl || activeModelUrl !== desired || (!current && !spineScene)) return;
+    const token = ++voicePreviewRequest;
+    const model = current, spine = spineScene;
+    const prepared = await prepareSpeech(line);
+    if (!prepared || token !== voicePreviewRequest || model !== current || spine !== spineScene) return;
+    window.stopInteractionActionPreview();
+    pendingAction = undefined;
+    endSpeech();
+    beginSpeech({ ...prepared, preview: true }, model, spine);
+    applyPersonMode();
+};
+
+window.playCharacterAction = async function (token, url, line, disabledActions = []) {
     if (pendingAction?.token !== token) return;
     const request = pendingAction;
     if (!line) logRuntimeEvent('本次互动没有可用本地语音');
@@ -1036,7 +1197,7 @@ window.playCharacterAction = async function (token, url, line) {
             if (!(playbackRate >= 0.75 && playbackRate <= 1.15)) return;
         }
         if (request.spine) {
-            spineAction(request.spine);
+            spineAction(request.spine, disabledActions);
         } else {
             try {
                 const played = group && await request.model.motion(group, 0, PIXI.live2d.MotionPriority.FORCE);
@@ -1073,9 +1234,10 @@ window.setWallpaperLayout = function (layout = {}) {
 
 let personMode = 'show';
 function applyPersonMode() {
-    const paused = personMode !== 'show';
-    character.style.visibility = personMode === 'hide' ? 'hidden' : '';
-    character.style.opacity = personMode === 'hide' ? '0' : '';
+    const paused = personMode !== 'show' && !speech?.preview && actionPreviewTimer === null;
+    const hidden = personMode === 'hide' && !speech?.preview && actionPreviewTimer === null;
+    character.style.visibility = hidden ? 'hidden' : '';
+    character.style.opacity = hidden ? '0' : '';
     if (paused) {
         pendingAction = undefined;
         endSpeech();
@@ -1098,12 +1260,243 @@ function applyPersonMode() {
     }
 }
 window.setPersonMode = function (mode) {
+    for (const layer of companionLayers.values()) {
+        layer.scene.personMode = mode;
+        sendCompanion(layer, "mode", mode);
+    }
     if (mode === personMode) return;
     personMode = mode;
     applyPersonMode();
 };
 
+const companionLayers = new Map();
+const parkedCompanionLayers = [];
+let companionClickId = 0;
+let companionClick;
+const companionChannel = '1999desk-companion';
+
+function sendCompanion(layer, type, value) {
+    layer?.frame.contentWindow?.postMessage({ channel: companionChannel, type, value }, '*');
+}
+
+window.setFrontCompanion = function (slug) {
+    for (const [key, layer] of companionLayers) {
+        layer.frame.style.zIndex = key === slug ? '1' : '';
+    }
+};
+
+function syncCompanion(scene) {
+    const entries = scene.companions || [];
+    const wanted = new Set(entries.map(entry => entry.slug));
+    for (const [slug, layer] of companionLayers) {
+        if (!wanted.has(slug)) {
+            if (companionInteraction?.slug === slug) releaseCompanionInteraction(companionInteraction.id);
+            layer.frame.style.opacity = '0';
+            layer.frame.style.zIndex = '';
+            layer.slug = null;
+            companionLayers.delete(slug);
+            parkedCompanionLayers.push(layer);
+            if (layer.ready) sendCompanion(layer, 'scene', { overlayOnly: true, characterHidden: true });
+            if (companionClick?.pending.delete(slug)) companionClick.results.delete(slug);
+        }
+    }
+    for (const { slug, model, framing } of entries) {
+        const layerScene = { model, framing, overlayOnly: true,
+            bottomInset: scene.bottomInset, personMode: scene.personMode };
+        const existing = companionLayers.get(slug);
+        if (existing) {
+            existing.scene = layerScene;
+            sendCompanion(existing, 'scene', layerScene);
+            continue;
+        }
+        const parked = parkedCompanionLayers.pop();
+        if (parked) {
+            parked.slug = slug;
+            parked.scene = layerScene;
+            companionLayers.set(slug, parked);
+            if (parked.ready) sendCompanion(parked, 'scene', layerScene);
+            continue;
+        }
+        const frame = document.createElement('iframe');
+        Object.assign(frame.style, {
+            position: 'absolute', inset: 0, width: '100%', height: '100%',
+            border: 0, pointerEvents: 'none', background: 'transparent', opacity: '0',
+        });
+        frame.setAttribute('aria-hidden', 'true');
+        frame.tabIndex = -1;
+        frame.src = 'stage.html?overlay=1';
+        const layer = { slug, frame, scene: layerScene, ready: false };
+        frame.addEventListener('load', () => {
+            layer.ready = true;
+            if (layer.slug) sendCompanion(layer, 'scene', layer.scene);
+        });
+        companionLayers.set(slug, layer);
+        character.before(frame);
+    }
+    window.setFrontCompanion(scene.frontCompanion);
+}
+
+window.queueCompanionClick = function (x, y) {
+    if (companionInteraction || interactionBusy()) return 0;
+    const slugs = [...companionLayers.keys()].filter(slug => companionLayers.get(slug).ready);
+    if (!slugs.length) return 0;
+    const id = ++companionClickId;
+    companionClick = { id, slugs, pending: new Set(slugs), results: new Map() };
+    for (const slug of slugs) sendCompanion(companionLayers.get(slug), 'click', { id, x, y });
+    return id;
+};
+
+window.takeCompanionClick = function (id) {
+    if (companionClick?.id !== id || companionClick.pending.size) return '';
+    const slug = [...companionClick.slugs].reverse().find(key => companionClick.results.get(key));
+    const request = companionClick.results.get(slug);
+    let result = null;
+    if (request && !companionInteraction && !interactionBusy()) {
+        const id = ++interactionSequence;
+        const timer = setTimeout(() => {
+            if (companionInteraction?.id === id) companionInteraction = undefined;
+        }, 3000);
+        companionInteraction = { id, slug, request, timer };
+        result = { slug, request: { token: id, spine: request.spine } };
+    }
+    companionClick = undefined;
+    return JSON.stringify(result);
+};
+
+function releaseCompanionInteraction(id) {
+    if (companionInteraction?.id !== id) return;
+    clearTimeout(companionInteraction.timer);
+    companionInteraction = undefined;
+}
+
+window.playCompanionAction = (slug, payload) => {
+    const interaction = companionInteraction;
+    if (interaction?.slug !== slug || interaction.id !== payload[0]) return;
+    clearTimeout(interaction.timer);
+    interaction.timer = setTimeout(() => releaseCompanionInteraction(interaction.id), 3000);
+    sendCompanion(companionLayers.get(slug), 'action', {
+        id: interaction.id, x: interaction.request.x, y: interaction.request.y, payload,
+    });
+};
+
+function runCharacterPreview(kind, payload) {
+    if (kind === 'voice') window.previewInteractionVoice(payload);
+    if (kind === 'action') window.previewInteractionAction(...payload);
+    if (kind === 'expression' && current && activeModelUrl === desired) {
+        window.stopInteractionActionPreview();
+        window.stopInteractionVoicePreview();
+        const line = { model: current };
+        startVoiceFace(line, { mood: 'preview', face: payload });
+        actionPreviewTimer = setTimeout(() => {
+            stopVoiceFace(line);
+            actionPreviewTimer = setTimeout(window.stopInteractionActionPreview, FACE_FADE_MS + 30);
+        }, 1600);
+        applyPersonMode();
+    }
+    if (kind === 'stop') {
+        window.stopInteractionVoicePreview();
+        window.stopInteractionActionPreview();
+        if (voiceFace?.line.model === current && voiceFace.line !== speech) {
+            stopVoiceFace(voiceFace.line);
+        }
+    }
+}
+
+let previewNamesId = 0;
+let previewNames;
+window.routeCharacterPreview = function (slug, kind, payload) {
+    if (kind === 'takeNames') {
+        if (previewNames?.id !== payload || previewNames.slug !== slug || !previewNames.names) return null;
+        const names = previewNames.names;
+        previewNames = undefined;
+        return names;
+    }
+    if (!slug) {
+        if (kind === 'names') return window.interactionSpineNames();
+        runCharacterPreview(kind, payload);
+        return null;
+    }
+    const layer = companionLayers.get(slug);
+    if (!layer?.ready) return null;
+    if (kind === 'names') {
+        const id = ++previewNamesId;
+        previewNames = { id, slug };
+        sendCompanion(layer, 'previewNames', id);
+        return id;
+    }
+    sendCompanion(layer, 'preview', { kind, payload });
+    return null;
+};
+
+window.addEventListener('message', event => {
+    const message = event.data;
+    if (message?.channel !== companionChannel) return;
+    if (window !== parent && event.source === parent) {
+        const value = message.value;
+        if (message.type === 'scene') window.setScene(value);
+        else if (message.type === 'mode') window.setPersonMode(value);
+        else if (message.type === 'preview') runCharacterPreview(value.kind, value.payload);
+        else if (message.type === 'previewNames') {
+            parent.postMessage({ channel: companionChannel, type: 'previewNamesResult',
+                value: { id: value, names: window.interactionSpineNames() } }, '*');
+        }
+        else if (message.type === 'action') {
+            const notify = type => parent.postMessage({
+                channel: companionChannel, type, value: { id: value.id },
+            }, '*');
+            const request = window.clickCharacter(value.x, value.y);
+            if (!request) {
+                notify('finished');
+                return;
+            }
+            notify('started');
+            window.playCharacterAction(request.token, ...value.payload.slice(1)).finally(() => {
+                const waitForIdle = () => {
+                    if (interactionBusy()) setTimeout(waitForIdle, 80);
+                    else notify('finished');
+                };
+                waitForIdle();
+            });
+        }
+        else if (message.type === 'click') {
+            const result = window.clickCharacter(value.x, value.y, true);
+            parent.postMessage({ channel: companionChannel, type: 'result', value: { id: value.id, result } }, '*');
+        }
+    } else if (message.type === 'mouthProbe' &&
+               [...companionLayers.values()].some(layer => event.source === layer.frame.contentWindow)) {
+        logRuntimeEvent(message.value);
+    } else if (message.type === 'painted') {
+        for (const layer of companionLayers.values()) {
+            if (event.source === layer.frame.contentWindow && message.value === layer.scene.model) {
+                layer.frame.style.opacity = '1';
+                break;
+            }
+        }
+    } else if (message.type === 'previewNamesResult' && previewNames?.id === message.value.id &&
+               event.source === companionLayers.get(previewNames.slug)?.frame.contentWindow) {
+        previewNames.names = message.value.names;
+    } else if ((message.type === 'started' || message.type === 'finished') &&
+               companionInteraction?.id === message.value?.id &&
+               event.source === companionLayers.get(companionInteraction.slug)?.frame.contentWindow) {
+        if (message.type === 'started') clearTimeout(companionInteraction.timer);
+        if (message.type === 'finished') releaseCompanionInteraction(message.value.id);
+    } else if (message.type === 'result' && companionClick?.id === message.value.id) {
+        for (const [slug, layer] of companionLayers) {
+            if (event.source !== layer.frame.contentWindow || !companionClick.pending.delete(slug)) continue;
+            companionClick.results.set(slug, message.value.result);
+            break;
+        }
+    }
+});
+
+let mainSceneSignature;
 window.setScene = async function (scene) {
+    const { companions, frontCompanion, ...mainScene } = scene;
+    const signature = JSON.stringify(mainScene);
+    syncCompanion(scene);
+    if (signature === mainSceneSignature && personMode === (scene.personMode || "show") &&
+        (activeModelUrl || !scene.model)) return;
+    mainSceneSignature = signature;
     window.setPersonMode(scene.personMode || "show");
     wallpaper.hidden = Boolean(scene.hideWallpaper || scene.overlayOnly);
     if (scene.overlayOnly) {
@@ -1162,7 +1555,11 @@ window.setScene = async function (scene) {
 
     function markPainted() {
         requestAnimationFrame(() => requestAnimationFrame(() => {
-            if (request === requestId) window.paintedModel = scene.model;
+            if (request !== requestId) return;
+            window.paintedModel = scene.model;
+            if (window !== parent) {
+                parent.postMessage({ channel: companionChannel, type: 'painted', value: scene.model }, '*');
+            }
         }));
     }
     let model;
@@ -1240,7 +1637,7 @@ window.setScene = async function (scene) {
         } catch (error) {
             console.warn('L2D portrait anchors unavailable', error);
         }
-        hideRigMarkers(model);
+        hideRigMarkers(model, scene.model);
         renderer.stage.addChild(model);
         current?.destroy();
         current = model;
