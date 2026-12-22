@@ -369,6 +369,35 @@ def character_models(slug):
             for title, stem in page.items]
 
 
+def correct_model_texture_order(stem, refs):
+    if stem != "302303":
+        return False
+    textures = refs.get("Textures")
+    reversed_order = ["textures/302303_shisihangshipifu_01.webp",
+                      "textures/302303_shisihangshipifu.webp"]
+    if textures != reversed_order:
+        return False
+    refs["Textures"] = list(reversed(textures))
+    return True
+
+
+def repair_cached_model_texture_order(stem, manifest):
+    if stem != "302303":
+        return
+    data = json.loads(manifest.read_bytes())
+    if not correct_model_texture_order(stem, data["FileReferences"]):
+        return
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=manifest.parent, delete=False) as file:
+            temporary = Path(file.name)
+            json.dump(data, file, ensure_ascii=False)
+        temporary.replace(manifest)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def model_manifest(stem, cache):
     if not stem.isdigit():
         raise ValueError("人物模型编号无效")
@@ -379,6 +408,7 @@ def model_manifest(stem, cache):
         return manifest
     data = cubism_catalog(stem, cache)
     refs = data["FileReferences"]
+    correct_model_texture_order(stem, refs)
     motions = refs.get("Motions", {})
     idle = motions.get("b_idle") or motions.get("Idle") or next(
         (value for name, value in motions.items() if "idle" in name.lower()), []

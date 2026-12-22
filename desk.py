@@ -1704,6 +1704,11 @@ class Desk(QWidget):
             for suffix in (".model3.json", ".skel"):
                 path = folder / (stem + suffix)
                 if path.is_file():
+                    if suffix == ".model3.json":
+                        try:
+                            uttu.repair_cached_model_texture_order(stem, path)
+                        except (OSError, ValueError, KeyError, TypeError) as error:
+                            diagnostics.failed("造型贴图顺序修复失败", error)
                     return QUrl.fromLocalFile(str(path)).toString()
         return None
 
