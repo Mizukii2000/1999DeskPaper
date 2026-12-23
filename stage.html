@@ -4,8 +4,8 @@
 <title>1999Desk</title>
 <style>
 html,body { margin:0; width:100%; height:100%; overflow:hidden; background:#201b16; }
-#wallpaper,#character { position:absolute; inset:0; width:100%; height:100%; }
-#wallpaper { object-fit:cover; }
+#wallpaper,#wallpaper-video,#character { position:absolute; inset:0; width:100%; height:100%; }
+#wallpaper,#wallpaper-video { object-fit:cover; }
 #wallpaper-error { position:absolute; top:16px; left:50%; transform:translateX(-50%);
                    z-index:2; font:14px sans-serif; background:#221f1b; color:#f0e2cb; padding:9px 14px; }
 #character { pointer-events:none; }
@@ -42,6 +42,7 @@ if (location.search === '?overlay=1') {
 </script>
 <img id="system-background" hidden alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover">
 <img id="wallpaper" alt="">
+<video id="wallpaper-video" hidden muted loop playsinline></video>
 <div id="character" aria-hidden="true"></div>
 <div id="wallpaper-error" role="status" hidden>壁纸无法显示，请在「壁纸」中重新选择。</div>
 <div id="notice" role="status" hidden></div>
@@ -199,6 +200,68 @@ character.addEventListener('webglcontextrestored', () => {
 const wallpaperError = document.querySelector('#wallpaper-error');
 let requestedWallpaper;
 let fallbackWallpaper;
+const wallpaperVideo = document.querySelector('#wallpaper-video');
+let videoWallpaperUrl = '';
+let videoWallpaperFailed = false;
+let decodedWallpaperActive = false;
+
+function setWallpaperVideoVolume(volume) {
+    wallpaperVideo.volume = Math.max(0, Math.min(1, volume / 100));
+    wallpaperVideo.muted = volume <= 0;
+}
+
+window.previewWallpaperVideoVolume = function (url, volume) {
+    if (url === videoWallpaperUrl) setWallpaperVideoVolume(volume);
+};
+
+function setVideoWallpaper(url, fallback = '', volume = 0) {
+    setWallpaperVideoVolume(volume);
+    if (videoWallpaperUrl === url) return;
+    videoWallpaperUrl = url;
+    videoWallpaperFailed = false;
+    decodedWallpaperActive = false;
+    wallpaperVideo.hidden = true;
+    wallpaperVideo.pause();
+    if (!url) {
+        wallpaperVideo.removeAttribute('src');
+        wallpaperVideo.load();
+        return;
+    }
+    wallpaperVideo.src = url;
+    wallpaperVideo.play().catch(() => {
+        if (videoWallpaperUrl !== url) return;
+        videoWallpaperFailed = true;
+        setWallpaper(fallback, '');
+        wallpaper.hidden = false;
+        logRuntimeEvent('视频壁纸无法播放，已使用默认壁纸');
+    });
+}
+
+wallpaperVideo.addEventListener('playing', () => {
+    if (!videoWallpaperUrl || decodedWallpaperActive) return;
+    wallpaperVideo.hidden = false;
+    wallpaper.hidden = true;
+});
+
+window.videoWallpaperStatus = function (url) {
+    if (url !== videoWallpaperUrl) return 'waiting';
+    if (decodedWallpaperActive || !wallpaperVideo.hidden) return 'playing';
+    return videoWallpaperFailed ? 'failed' : 'waiting';
+};
+
+window.presentDecodedWallpaper = function (url, frame) {
+    if (url !== videoWallpaperUrl) return;
+    if (!decodedWallpaperActive) {
+        if (!wallpaperVideo.hidden) return;
+        decodedWallpaperActive = true;
+        wallpaperVideo.pause();
+        logRuntimeEvent('视频壁纸使用 Qt 解码播放');
+    }
+    wallpaper.src = frame;
+    wallpaper.hidden = false;
+    wallpaperError.hidden = true;
+};
+
 let usedFallback = false;
 
 function setWallpaper(url, fallback) {
@@ -278,7 +341,8 @@ window.inspectLayer = function (expected) {
     const cubismManager = current?.internalModel.motionManager;
     const modelClockMs = track ? track.trackTime * 1000 : current?.elapsedTime;
     const motion = track ? track.animation.name : cubismManager?.state.currentGroup;
-    const image = wallpaper.hidden ? systemBackground : wallpaper;
+    const video = !wallpaperVideo.hidden;
+    const image = video ? wallpaperVideo : wallpaper.hidden ? systemBackground : wallpaper;
     const rect = image.getBoundingClientRect();
     const canvas = spineScene?.player?.canvas || (renderer?.view.isConnected ? renderer.view : null);
     const transparent = node => getComputedStyle(node).backgroundColor === 'rgba(0, 0, 0, 0)';
@@ -286,9 +350,11 @@ window.inspectLayer = function (expected) {
         time: Math.round(performance.now()), frames: modelFrameCount, paused: personMode !== "show", mode: personMode,
         modelClockMs, motion, modelRequest: requestId,
         viewport: innerWidth + '×' + innerHeight + ' @' + devicePixelRatio,
-        image: image.hidden ? '无图片层' : image.naturalWidth + '×' + image.naturalHeight,
-        decoded: image.complete && image.naturalWidth > 0,
-        matches: !expected ? !wallpaper.getAttribute("src") : wallpaper.src === new URL(expected, document.baseURI).href, off: wallpaper.hidden,
+        image: image.hidden ? '无图片层' : video ? image.videoWidth + '×' + image.videoHeight : image.naturalWidth + '×' + image.naturalHeight,
+        decoded: video ? image.readyState >= 2 : image.complete && image.naturalWidth > 0,
+        matches: !expected ? !wallpaper.getAttribute("src") && !videoWallpaperUrl :
+            (video || decodedWallpaperActive ? videoWallpaperUrl : wallpaper.src) === new URL(expected, document.baseURI).href,
+        off: wallpaper.hidden && !videoWallpaperUrl,
         layout: wallpaper.style.width + ' / ' + wallpaper.style.objectPosition,
         rect: [rect.x,rect.y,rect.width,rect.height].map(Math.round).join(','),
         cover: rect.left <= 1 && rect.top <= 1 && rect.right >= innerWidth-1 && rect.bottom >= innerHeight-1,
@@ -301,7 +367,11 @@ window.inspectLayer = function (expected) {
 
 window.runtimeCheck = function () {
     if (!runtimeProbe) return null;
-    const image = wallpaper.hidden ? (systemBackground.hidden ? '已关闭，使用系统桌面底色' : '已关闭，使用 Windows 壁纸') : !wallpaper.getAttribute('src') ? '异常：没有可用壁纸' :
+    const image = videoWallpaperUrl
+        ? (decodedWallpaperActive ? '正常：视频正在播放（Qt 解码）' :
+            videoWallpaperFailed ? '异常：视频无法播放，已尝试使用默认壁纸' :
+            wallpaperVideo.hidden ? '等待：视频仍在加载' : '正常：视频正在播放')
+        : wallpaper.hidden ? (systemBackground.hidden ? '已关闭，使用系统桌面底色' : '已关闭，使用 Windows 壁纸') : !wallpaper.getAttribute('src') ? '异常：没有可用壁纸' :
         !wallpaper.complete ? '等待：图片仍在加载' :
         !wallpaper.naturalWidth ? '异常：图片无法读取或解码' :
         usedFallback ? '警告：所选图片无法解码，已显示默认壁纸' : '正常：图片已加载';
@@ -1224,12 +1294,14 @@ window.setWallpaperLayout = function (layout = {}) {
     const x = Math.max(0, Math.min(100, layout.x ?? 50));
     const y = Math.max(0, Math.min(100, layout.y ?? 50));
     // Align the enlarged box and its cover crop to the same relative point.
-    Object.assign(wallpaper.style, {
+    const style = {
         width: zoom + '%', height: zoom + '%',
         left: (100 - zoom) * x / 100 + '%',
         top: (100 - zoom) * y / 100 + '%',
         objectPosition: x + '% ' + y + '%',
-    });
+    };
+    Object.assign(wallpaper.style, style);
+    Object.assign(wallpaperVideo.style, style);
 };
 
 let personMode = 'show';
@@ -1498,7 +1570,10 @@ window.setScene = async function (scene) {
         (activeModelUrl || !scene.model)) return;
     mainSceneSignature = signature;
     window.setPersonMode(scene.personMode || "show");
-    wallpaper.hidden = Boolean(scene.hideWallpaper || scene.overlayOnly);
+    const video = Boolean(scene.wallpaperVideo && !scene.hideWallpaper && !scene.overlayOnly);
+    if (!video) setVideoWallpaper('');
+    wallpaper.hidden = Boolean(scene.hideWallpaper || scene.overlayOnly ||
+        (video && !wallpaperVideo.hidden));
     if (scene.overlayOnly) {
         document.documentElement.style.background = document.body.style.background = 'transparent';
         systemBackground.hidden = true;
@@ -1511,7 +1586,13 @@ window.setScene = async function (scene) {
         systemBackground.hidden = true;
         document.body.style.backgroundColor = '#201b16';
         window.setWallpaperLayout(scene.wallpaperLayout);
-        setWallpaper(scene.wallpaper, scene.fallbackWallpaper);
+        if (video) {
+            setWallpaper(scene.fallbackWallpaper, '');
+            setVideoWallpaper(scene.wallpaper, scene.fallbackWallpaper, scene.wallpaperVideoVolume);
+            wallpaper.hidden = !wallpaperVideo.hidden;
+        } else {
+            setWallpaper(scene.wallpaper, scene.fallbackWallpaper);
+        }
     }
     const nextInset = Math.max(0, scene.bottomInset || 0);
     const nextFraming = {

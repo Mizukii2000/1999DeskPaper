@@ -75,7 +75,7 @@ from PySide6.QtWidgets import (
 )
 
 from desktop_audio import CoreAudio
-from library import PanelDialog, PanelCombo
+from library import PanelDialog, PanelCombo, is_video_wallpaper
 
 
 class AudioFollow(QObject):
@@ -736,6 +736,40 @@ class WallpaperEditor:
             self.desk.update_stage()
         dialog.deleteLater()
 
+    @staticmethod
+    def load_video_layout_frame(path, preview):
+        from PySide6.QtMultimedia import QMediaPlayer, QVideoSink
+
+        player = QMediaPlayer(preview)
+        sink = QVideoSink(player)
+        timer = QTimer(player)
+        timer.setSingleShot(True)
+        player.setVideoSink(sink)
+        finished = False
+
+        def stop():
+            player.stop()
+            player.deleteLater()
+
+        def receive(frame):
+            nonlocal finished
+            if finished or not frame.isValid():
+                return
+            image = frame.toImage()
+            if image.isNull():
+                return
+            finished = True
+            preview.image = QPixmap.fromImage(image)
+            preview.update()
+            timer.start(0)
+
+        sink.videoFrameChanged.connect(receive)
+        timer.timeout.connect(stop)
+        player.errorOccurred.connect(lambda *_: timer.start(0))
+        player.setSource(QUrl.fromLocalFile(str(path.resolve())))
+        timer.start(4000)
+        player.play()
+
     def wallpaper_page(self, index, size):
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -747,11 +781,16 @@ class WallpaperEditor:
         path = Path(self.desk.state.get(prefix + "wallpaper") or self.desk.default_wallpaper)
         if not path.is_file():
             path = self.desk.default_wallpaper
-        image = QPixmap(str(path))
+        video = is_video_wallpaper(path)
+        image = QPixmap(16, 9) if video else QPixmap(str(path))
+        if video:
+            image.fill(Qt.GlobalColor.transparent)
         if image.isNull():
             layout.addWidget(QLabel("无法读取壁纸，请重新选择图片。"))
             return page, None
         preview = WallpaperPreview(image, size, self.desk.wallpaper_layout(prefix, path))
+        if video:
+            self.load_video_layout_frame(path, preview)
         original = preview.values()
         row = QHBoxLayout()
         row.addWidget(preview, 0, Qt.AlignmentFlag.AlignCenter)

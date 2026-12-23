@@ -3,16 +3,23 @@ import desk_diagnostics as diagnostics
 from functools import partial
 from hashlib import sha256
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, QRectF, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QIcon, QPalette, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QApplication, QListWidget, QListView, QMenu, QMessageBox, QStyledItemDelegate, QPushButton, QScrollArea, QSizeGrip, QStyle, QSizePolicy, QStyleOptionViewItem, QStyleOptionToolButton, QStylePainter, QToolButton, QVBoxLayout, QWidget,
+    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QListWidget, QListView, QMenu, QMessageBox, QStyledItemDelegate, QPushButton, QScrollArea, QSizeGrip, QStyle, QSizePolicy, QStyleOptionViewItem, QStyleOptionToolButton, QStylePainter, QSlider, QToolButton, QVBoxLayout, QWidget,
 )
 
 import uttu
 import character_assets
 import voice
+
+
+VIDEO_SUFFIXES = {".mp4", ".webm", ".m4v", ".ogv"}
+
+
+def is_video_wallpaper(path):
+    return Path(path).suffix.casefold() in VIDEO_SUFFIXES
 
 
 class ResourceGroupDelegate(QStyledItemDelegate):
@@ -217,6 +224,101 @@ class PanelDialog(QDialog):
             outer.addWidget(grip, 0, Qt.AlignmentFlag.AlignRight)
 
 
+class VideoPreviews(QObject):
+    """Use one muted decoder for posters and the card under the mouse."""
+
+    def __init__(self, panel):
+        super().__init__(panel)
+        from PySide6.QtMultimedia import QMediaPlayer, QVideoSink
+
+        self.player = QMediaPlayer(self)
+        self.sink = QVideoSink(self)
+        self.player.setVideoSink(self.sink)
+        self.sink.videoFrameChanged.connect(self.frame_ready)
+        self.player.errorOccurred.connect(self.failed)
+        self.player.durationChanged.connect(self.duration_ready)
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.finish_poster)
+        self.queue = []
+        self.posters = {}
+        self.durations = {}
+        self.card = None
+        self.hovered = False
+
+    def reset(self):
+        self.queue.clear()
+        self.stop()
+
+    def stop(self):
+        self.card = None
+        self.hovered = False
+        self.timer.stop()
+        self.player.stop()
+        self.player.setSource(QUrl())
+
+    def add(self, card):
+        card.video_duration = self.durations.get(card.key, "")
+        if card.key in self.posters:
+            card.setIcon(self.posters[card.key])
+        else:
+            self.queue.append(card)
+
+    def next_poster(self):
+        if self.card is None and self.queue and self.parent().isVisible():
+            self.play(self.queue.pop(0), False)
+
+    def play(self, card, hovered):
+        if self.card is card and self.hovered == hovered:
+            return
+        self.stop()
+        self.card, self.hovered = card, hovered
+        self.player.setLoops(-1 if hovered else 1)
+        self.player.setSource(QUrl.fromLocalFile(str(card.key.resolve())))
+        if not hovered:
+            self.timer.start(1800)
+        self.player.play()
+
+    def leave(self, card):
+        if self.card is card and self.hovered:
+            if card.key in self.posters:
+                card.setIcon(self.posters[card.key])
+            self.stop()
+            self.next_poster()
+
+    def duration_ready(self, milliseconds):
+        if self.card is None or milliseconds <= 0:
+            return
+        minutes, seconds = divmod(milliseconds // 1000, 60)
+        label = f"{minutes}:{seconds:02d}"
+        self.durations[self.card.key] = label
+        self.card.video_duration = label
+        self.card.update()
+
+    def frame_ready(self, frame):
+        card = self.card
+        if card is None or not frame.isValid():
+            return
+        image = frame.toImage()
+        if image.isNull():
+            return
+        image = image.scaled(420, 240, Qt.AspectRatioMode.KeepAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
+        icon = QIcon(QPixmap.fromImage(image))
+        self.posters.setdefault(card.key, icon)
+        card.setIcon(icon)
+        if not self.hovered:
+            self.timer.start(0)
+
+    def failed(self, *_):
+        if self.card is not None:
+            self.timer.start(0)
+
+    def finish_poster(self):
+        self.stop()
+        self.next_poster()
+
+
 class PlacementBadge(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
@@ -256,6 +358,16 @@ class ResourceCard(QToolButton):
             self.setAccessibleDescription(text)
             self.update()
 
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        if getattr(self, "video_previews", None):
+            self.video_previews.play(self, True)
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if getattr(self, "video_previews", None):
+            self.video_previews.leave(self)
+
     def paintEvent(self, event):
         if self.objectName() == "wallpaperTile":
             with QPainter(self) as painter:
@@ -281,7 +393,7 @@ class ResourceCard(QToolButton):
                     painter.fillRect(rect, QColor(12, 10, 9, 190))
                     painter.setPen(QColor("#fff2df"))
                     painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.overlay_text)
-                elif self.underMouse():
+                elif self.underMouse() and not getattr(self, "video_previews", None):
                     metrics = self.fontMetrics()
                     caption = QRectF(rect)
                     caption.setTop(rect.bottom() - metrics.height() - 14)
@@ -290,9 +402,35 @@ class ResourceCard(QToolButton):
                     title = metrics.elidedText(self.text(), Qt.TextElideMode.ElideRight,
                                                int(caption.width()) - 20)
                     painter.drawText(caption, Qt.AlignmentFlag.AlignCenter, title)
+                if getattr(self, "video_previews", None) and not self.overlay_text:
+                    if not self.underMouse() or image.isNull():
+                        badge = QRectF(0, 0, 32, 32)
+                        badge.moveCenter(rect.center())
+                        painter.setPen(QColor(255, 255, 255, 225))
+                        painter.setBrush(QColor(20, 16, 14, 60))
+                        painter.drawEllipse(badge)
+                        center = badge.center()
+                        triangle = QPainterPath()
+                        triangle.moveTo(center.x() - 4, center.y() - 7)
+                        triangle.lineTo(center.x() + 7, center.y())
+                        triangle.lineTo(center.x() - 4, center.y() + 7)
+                        triangle.closeSubpath()
+                        painter.fillPath(triangle, QColor("#ffffff"))
+                    duration = getattr(self, "video_duration", "")
+                    if duration:
+                        metrics = self.fontMetrics()
+                        width = metrics.horizontalAdvance(duration) + 8
+                        label = QRectF(rect.right() - width - 6, rect.bottom() - metrics.height() - 7,
+                                       width, metrics.height() + 2)
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(QColor(20, 16, 14, 170))
+                        painter.drawRoundedRect(label, 3, 3)
+                        painter.setPen(QColor("#ffffff"))
+                        painter.drawText(label, Qt.AlignmentFlag.AlignCenter, duration)
                 painter.setClipping(False)
                 painter.setPen(QColor("#ef8850" if self.underMouse() or self.hasFocus() or self.isChecked()
                                       else "#824828"))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawPath(clip)
             return
         if not self.overlay_text:
@@ -366,8 +504,14 @@ class ResourceLibrary(PanelDialog):
             self.online.clicked.connect(self.toggle_wallpaper_source)
             controls.addWidget(self.online)
             from audio_settings import LayoutButton
-            add = QPushButton("导入图片")
-            add.clicked.connect(self.import_local)
+            add = PanelCombo()
+            add.setFixedWidth(98)
+            add.addItem("本地导入")
+            add.addItem("导入图片")
+            add.addItem("导入视频")
+            add.activated.connect(self.import_wallpaper_choice)
+            self.import_menu = add
+            self.video_previews = VideoPreviews(self)
             controls.addWidget(add)
             adjust = LayoutButton()
             adjust.setFixedSize(34, 32)
@@ -528,6 +672,8 @@ class ResourceLibrary(PanelDialog):
             """)
             layout.addWidget(view, 0, Qt.AlignmentFlag.AlignTop)
         labels = ["本地资源" if self.browsing else "全部", *uttu.Scrapbook.categories.values()]
+        if not self.browsing:
+            labels.append("视频")
         categories.addItems(labels)
         categories.setCurrentRow(labels.index((self.category if self.browsing else self.local_category) or labels[0]))
         categories.setProperty("activeRow", categories.currentRow())
@@ -602,6 +748,8 @@ class ResourceLibrary(PanelDialog):
         self.render()
 
     def render(self):
+        if not self.people:
+            self.video_previews.reset()
         self.generation += 1
         self.pending_thumbnails.clear()
         while self.grid.count():
@@ -625,7 +773,9 @@ class ResourceLibrary(PanelDialog):
         else:
             paths = [self.desk.default_wallpaper, *map(Path, self.desk.state.get("library", []))]
             paths += sorted((self.desk.backgrounds).rglob("*.webp"))
-            if self.local_category:
+            if self.local_category == "视频":
+                paths = [path for path in paths if is_video_wallpaper(path)]
+            elif self.local_category:
                 folders = dict(zip(uttu.Scrapbook.categories.values(),
                                    ("main_story", "character_story", "illustrations", "backgrounds")))
                 folder = self.desk.backgrounds / folders[self.local_category]
@@ -671,7 +821,12 @@ class ResourceLibrary(PanelDialog):
             cols = 6 if self.people else 3
             self.grid.addWidget(card, index // cols, index % cols)
             if isinstance(key, Path):
-                card.setIcon(QIcon(str(key)))
+                if not self.people and is_video_wallpaper(key):
+                    card.video_previews = self.video_previews
+                    card.setProperty("previewStatus", "视频")
+                    self.video_previews.add(card)
+                else:
+                    card.setIcon(QIcon(str(key)))
             elif self.people and not group:
                 record = self.desk.state["characters"][key]
                 stem = record.get("default")
@@ -691,10 +846,19 @@ class ResourceLibrary(PanelDialog):
         self.grid.activate()
         self.scroll.verticalScrollBar().setValue(0)
         self.schedule_thumbnails()
+        if not self.people:
+            self.video_previews.next_poster()
 
     def showEvent(self, event):
         super().showEvent(event)
         self.schedule_thumbnails()
+        if not self.people:
+            self.video_previews.next_poster()
+
+    def hideEvent(self, event):
+        if not self.people:
+            self.video_previews.stop()
+        super().hideEvent(event)
 
     def schedule_thumbnails(self, *_):
         QTimer.singleShot(40, self, self.load_visible_thumbnails)
@@ -907,12 +1071,16 @@ class ResourceLibrary(PanelDialog):
         if group:
             folder = uttu.wallpaper_folder(self.desk.backgrounds, group)
             path = folder / Path(item[1]).with_suffix(".webp").name
+        volume = menu.addAction("音量设置") if not group and is_video_wallpaper(path) else None
         menu.addSeparator()
         remove = menu.addAction("删除壁纸")
         remove.setEnabled(path.is_file() and path.resolve() != self.desk.default_wallpaper.resolve())
         chosen = menu.exec(card.mapToGlobal(point))
         menu.deleteLater()
         if not chosen:
+            return
+        if chosen == volume:
+            self.edit_video_volume(path)
             return
         if chosen == remove:
             self.delete_wallpaper(path)
@@ -923,6 +1091,42 @@ class ResourceLibrary(PanelDialog):
                           apply, "正在下载原图…", card_key=item[1])
         else:
             apply(item[1])
+
+    def edit_video_volume(self, path):
+        dialog = PanelDialog(self.desk, "视频音量")
+        row = QHBoxLayout()
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(0, 100)
+        slider.setAccessibleName("视频音量")
+        palette = slider.palette()
+        palette.setColor(QPalette.ColorRole.Highlight, QColor("#df6931"))
+        palette.setColor(QPalette.ColorRole.Accent, QColor("#df6931"))
+        slider.setPalette(palette)
+        original = self.desk.wallpaper_video_volume(path)
+        slider.setValue(original)
+        label = QLabel(f"{slider.value()}%")
+        def preview(value):
+            label.setText(f"{value}%")
+            self.desk.preview_video_wallpaper_volume(path, value)
+
+        slider.valueChanged.connect(preview)
+        row.addWidget(slider, 1)
+        row.addWidget(label)
+        dialog.body.addLayout(row)
+        buttons = QDialogButtonBox()
+        save = buttons.addButton("保存", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        save.setAutoDefault(False)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        dialog.body.addWidget(buttons)
+        dialog.resize(320, dialog.sizeHint().height())
+        if dialog.exec():
+            self.desk.state.setdefault("wallpaper_video_volumes", {})[str(path.resolve())] = slider.value()
+            self.desk.save_scene()
+        else:
+            self.desk.preview_video_wallpaper_volume(path, original)
+        dialog.deleteLater()
 
     def delete_wallpaper(self, path):
         from PySide6.QtCore import QFile
@@ -1065,19 +1269,28 @@ class ResourceLibrary(PanelDialog):
         self.run_task(install, installed, "正在下载造型、动作、表情和英文语音…",
                       card_key=slug, finish_when_hidden=True)
 
-    def import_local(self):
-        picker = QFileDialog(self, "导入壁纸", "", "图片 (*.png *.jpg *.jpeg *.webp)")
+    def import_wallpaper_choice(self, index):
+        self.import_menu.setCurrentIndex(0)
+        if index:
+            self.import_local(video=index == 2)
+
+    def import_local(self, *, video=False):
+        filters = "视频 (*.mp4 *.webm *.m4v *.ogv)" if video else "图片 (*.png *.jpg *.jpeg *.webp)"
+        picker = QFileDialog(self, "导入视频" if video else "导入图片", "", filters)
         picker.setOption(QFileDialog.Option.DontUseNativeDialog)
         picker.setFileMode(QFileDialog.FileMode.ExistingFile)
         picker.setWindowIcon(self.windowIcon())
         picker.setStyleSheet(self.desk.panel_style)
         if picker.exec():
             selected = picker.selectedFiles()[0]
+            if video != is_video_wallpaper(selected):
+                self.status.setText("请选择对应类型的文件。")
+                return
             entries = self.desk.state.setdefault("library", [])
             if selected not in entries:
                 entries.append(selected)
             self.desk.apply_wallpaper(Path(selected))
-            self.select_wallpapers()
+            self.select_wallpapers(local="视频" if video else None)
 
     def update_visibility_button(self):
         state = self.desk.state

@@ -7,11 +7,11 @@ import desk_diagnostics as diagnostics
 import sys
 import winreg
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QByteArray, QElapsedTimer, QEvent, QPoint, QSize, Qt, QStandardPaths, QThread, QTimer, QUrl, Slot
+from PySide6.QtCore import QAbstractNativeEventFilter, QBuffer, QIODevice, QByteArray, QElapsedTimer, QEvent, QPoint, QSize, Qt, QStandardPaths, QThread, QTimer, QUrl, Slot
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QCursor, QFontDatabase, QIcon, QPainter, QPainterPath, QPixmap
 
-from library import PanelDialog, ResourceLibrary, submit, PanelCombo
+from library import PanelDialog, ResourceLibrary, submit, PanelCombo, is_video_wallpaper
 from audio_settings import AudioFollow, AudioSettings, mouth_options, expression_options
 import uttu
 import voice
@@ -1294,7 +1294,106 @@ class Desk(QWidget):
                 position_hosted(self.second, target)
         self.update_stage()
 
+    def wallpaper_video_volume(self, path):
+        volumes = self.state.get("wallpaper_video_volumes", {})
+        value = volumes.get(str(path.resolve()), 100) if isinstance(volumes, dict) else 100
+        return max(0, min(100, value)) if isinstance(value, int) else 0
+
+    def preview_video_wallpaper_volume(self, path, volume):
+        target = path.resolve()
+        for window in (self, self.second):
+            if window is None:
+                continue
+            url = getattr(window, "video_wallpaper_url", "")
+            if not url or Path(QUrl(url).toLocalFile()).resolve() != target:
+                continue
+            window.video_wallpaper_volume = volume / 100
+            output = getattr(window, "video_wallpaper_audio", None)
+            if output:
+                output.setVolume(window.video_wallpaper_volume)
+            args = json.dumps([url, volume])
+            window.stage.page().runJavaScript(f"window.previewWallpaperVideoVolume?.(...{args})")
+
+    def sync_wallpaper_video(self, window, scene):
+        url = scene["wallpaper"] if scene.get("wallpaperVideo") and not scene["hideWallpaper"] else ""
+        window.video_wallpaper_volume = scene.get("wallpaperVideoVolume", 0) / 100
+        output = getattr(window, "video_wallpaper_audio", None)
+        if output:
+            output.setVolume(window.video_wallpaper_volume)
+        if getattr(window, "video_wallpaper_url", "") == url:
+            return
+        window.video_wallpaper_url = url
+        player = getattr(window, "video_wallpaper_player", None)
+        if player:
+            player.stop()
+            player.setSource(QUrl())
+        if not url:
+            return
+
+        def check(attempt=0):
+            if window.video_wallpaper_url != url:
+                return
+
+            def result(status):
+                if window.video_wallpaper_url != url or status == "playing":
+                    return
+                if status == "failed" or attempt == 5:
+                    self.start_decoded_wallpaper(window, url)
+                else:
+                    QTimer.singleShot(450, window, lambda: check(attempt + 1))
+
+            window.stage.page().runJavaScript("window.videoWallpaperStatus?.(" + json.dumps(url) + ")", result)
+
+        QTimer.singleShot(400, window, check)
+
+    def start_decoded_wallpaper(self, window, url):
+        from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
+
+        player = getattr(window, "video_wallpaper_player", None)
+        if player is None:
+            player = window.video_wallpaper_player = QMediaPlayer(window)
+            output = window.video_wallpaper_audio = QAudioOutput(player)
+            player.setAudioOutput(output)
+            sink = QVideoSink(player)
+            player.setVideoSink(sink)
+            clock = QElapsedTimer()
+            clock.start()
+            pending = False
+
+            def frame_ready(frame):
+                nonlocal pending
+                source = window.video_wallpaper_url
+                if not source or player.source() != QUrl(source) or not frame.isValid():
+                    return
+                if pending or clock.elapsed() < 41:
+                    return
+                clock.restart()
+                image = frame.toImage()
+                if image.isNull():
+                    return
+                buffer = QBuffer()
+                buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+                if not image.save(buffer, "JPEG", 95):
+                    return
+                encoded = bytes(buffer.data().toBase64()).decode("ascii")
+                args = json.dumps([source, "data:image/jpeg;base64," + encoded])
+                pending = True
+
+                def delivered(_result):
+                    nonlocal pending
+                    pending = False
+
+                window.stage.page().runJavaScript(f"window.presentDecodedWallpaper?.(...{args})", delivered)
+
+            sink.videoFrameChanged.connect(frame_ready)
+            player.errorOccurred.connect(lambda *_: diagnostics.event("视频壁纸解码失败"))
+            player.setLoops(-1)
+        window.video_wallpaper_audio.setVolume(window.video_wallpaper_volume)
+        player.setSource(QUrl(url))
+        player.play()
+
     def present_scene(self, window, scene):
+        self.sync_wallpaper_video(window, scene)
         window.last_scene = scene
         window.scene_revision = getattr(window, "scene_revision", 0) + 1
         revision = window.scene_revision
@@ -1434,6 +1533,8 @@ class Desk(QWidget):
         ) if self.attached else 0
         scene = {
             "wallpaper": QUrl.fromLocalFile(str(background)).toString() if background.is_file() else "",
+            "wallpaperVideo": is_video_wallpaper(background),
+            "wallpaperVideoVolume": self.wallpaper_video_volume(background) if is_video_wallpaper(background) else 0,
             "fallbackWallpaper": QUrl.fromLocalFile(str(fallback_background)).toString()
             if fallback_background.is_file() else "",
             "hideWallpaper": not self.state.get("show_wallpaper", True),
@@ -1478,6 +1579,8 @@ class Desk(QWidget):
                 path = fallback_background
             secondary = dict(scene,
                 wallpaperLayout=self.wallpaper_layout("second_", path),
+                wallpaperVideo=is_video_wallpaper(path),
+                wallpaperVideoVolume=self.wallpaper_video_volume(path) if is_video_wallpaper(path) else 0,
                 hideWallpaper=not self.state.get("second_show_wallpaper", True),
                 wallpaper=QUrl.fromLocalFile(str(path)).toString() if path.is_file() else "",
                 bottomInset=max(0, screen.geometry().bottom()-screen.availableGeometry().bottom()),
