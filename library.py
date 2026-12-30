@@ -580,6 +580,9 @@ class ResourceLibrary(PanelDialog):
             self.video_previews = VideoPreviews(self)
             if binding_stem:
                 self.online.setText("取消")
+                self.clear_binding = QPushButton("取消绑定")
+                self.clear_binding.clicked.connect(self.unbind_wallpaper)
+                controls.addWidget(self.clear_binding)
                 self.confirm_binding = QPushButton("保存")
                 self.confirm_binding.clicked.connect(self.confirm_wallpaper)
                 controls.addWidget(self.confirm_binding)
@@ -689,6 +692,7 @@ class ResourceLibrary(PanelDialog):
         source = self.online if self.people else self.group
         source.setEnabled(False)
         if self.binding_stem:
+            self.clear_binding.setEnabled(False)
             self.confirm_binding.setEnabled(False)
         else:
             self.online.setEnabled(False)
@@ -700,6 +704,7 @@ class ResourceLibrary(PanelDialog):
                 from shiboken6 import isValid
                 if not isValid(self) or not self.isVisible():
                     return
+                self.clear_binding.setEnabled(self.has_wallpaper_binding())
                 self.confirm_binding.setEnabled(True)
             if error:
                 diagnostics.failed(task + "失败", error)
@@ -1627,12 +1632,21 @@ class ResourceLibrary(PanelDialog):
         return str(item[1])
 
     def update_binding_checks(self):
+        self.clear_binding.setEnabled(self.has_wallpaper_binding() and not self.busy)
         for i in range(self.grid.count()):
             card = self.grid.itemAt(i).widget()
             path = card.binding_path
             card.setChecked(path == self.selected_wallpaper)
-        self.status.setText(("已选 · " + Path(self.selected_wallpaper).stem + "，再次点击可取消绑定")
+        self.status.setText(("已选 · " + Path(self.selected_wallpaper).stem + "，点击保存后生效")
                             if self.selected_wallpaper else "未绑定壁纸")
+
+    def has_wallpaper_binding(self):
+        return bool(self.desk.state.get("outfit_wallpapers", {}).get(self.binding_stem))
+
+    def unbind_wallpaper(self):
+        if not self.busy and self.has_wallpaper_binding():
+            self.selected_wallpaper = None
+            self.accept()
 
     def confirm_wallpaper(self):
         if self.busy:
