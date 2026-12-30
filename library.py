@@ -3,7 +3,7 @@ import desk_diagnostics as diagnostics
 from functools import partial
 from hashlib import sha256
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, QRectF, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, QPointF, QRunnable, QThreadPool, QTimer, QRectF, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QIcon, QPalette, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -55,7 +55,6 @@ class PanelCombo(QComboBox):
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        from PySide6.QtCore import QPointF
         from PySide6.QtGui import QPen
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -94,11 +93,15 @@ class PanelCombo(QComboBox):
                 pass
 
 
-class WallpaperPopup(QDialog):
+class ResourcePopup(QDialog):
+    def __init__(self, parent, anchor):
+        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint |
+                         Qt.WindowType.NoDropShadowWindowHint)
+        self.anchor = anchor
+
     def mousePressEvent(self, event):
         # Qt normally replays the dismissing press on the underlying combo.
-        if self.parentWidget().group.rect().contains(
-                self.parentWidget().group.mapFromGlobal(event.globalPosition().toPoint())):
+        if self.anchor.rect().contains(self.anchor.mapFromGlobal(event.globalPosition().toPoint())):
             self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
             self.reject()
             return
@@ -124,11 +127,19 @@ class WallpaperMenuDelegate(QStyledItemDelegate):
         painter.setPen(QColor("#f4ead9"))
         arrow = self.parent().property("categories") and index.row() > 0
         area = rect.adjusted(14, 0, -28 if arrow else -10, 0)
+        icon = index.data(Qt.ItemDataRole.DecorationRole)
+        if isinstance(icon, QIcon):
+            icon.paint(painter, area.left(), rect.center().y() - 16, 22, 32)
+            area.adjust(30, 0, 0, 0)
         title = option.fontMetrics.elidedText(index.data(), Qt.TextElideMode.ElideRight, area.width())
         painter.drawText(area, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, title)
         if arrow:
-            painter.drawText(rect.adjusted(0, 0, -12, 0),
-                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, "▸")
+            x = rect.right() - 15
+            y = rect.top() + rect.height() / 2
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setBrush(painter.pen().color())
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawPolygon([QPointF(x, y - 4), QPointF(x + 6, y), QPointF(x, y + 4)])
         if index.row() == self.parent().property("activeRow"):
             painter.fillRect(rect.left(), rect.bottom()-1, rect.width(), 2, QColor("#df6931"))
         painter.restore()
@@ -522,6 +533,14 @@ class ResourceLibrary(PanelDialog):
             self.online = QPushButton("浏览 UTTU")
             self.online.clicked.connect(self.load_catalog)
             controls.addWidget(self.online)
+            self.person_filters = {}
+            self.filter_row = 0
+            self.filter_button = WallpaperSource()
+            self.filter_button.addItem("筛选人物")
+            self.filter_button.setFixedWidth(106)
+            self.filter_button.requested.connect(self.choose_person_filter)
+            controls.addWidget(self.filter_button)
+            self.filter_button.hide()
             self.management = WallpaperSource()
             self.management.addItem("人物管理")
             self.management.setFixedWidth(106)
@@ -616,6 +635,10 @@ class ResourceLibrary(PanelDialog):
         WallpaperEditor(self.desk).adjust_wallpaper()
 
     def load_catalog(self):
+        if self.group.currentData():
+            self.group.setCurrentIndex(0)
+            return
+
         def loaded(data):
             self.catalog = data
             if self.group.count() == 1:
@@ -624,7 +647,7 @@ class ResourceLibrary(PanelDialog):
                 self.render()
             else:
                 self.group.setCurrentIndex(1)
-        self.run_task(uttu.characters, loaded, "正在读取 UTTU 目录…")
+        self.run_task(uttu.character_catalog, loaded, "正在读取 UTTU 目录…")
 
     def toggle_wallpaper_source(self):
         if self.browsing:
@@ -650,8 +673,7 @@ class ResourceLibrary(PanelDialog):
         self.render()
 
     def choose_source(self):
-        popup = WallpaperPopup(self, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
-                        | Qt.WindowType.NoDropShadowWindowHint)
+        popup = ResourcePopup(self, self.group)
         popup.setStyleSheet("QDialog { background:#1d1d1c; border:0; border-radius:0; }")
         layout = QHBoxLayout(popup)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -744,7 +766,97 @@ class ResourceLibrary(PanelDialog):
         self.source_popup = None
         popup.deleteLater()
 
+    def choose_person_filter(self):
+        popup = ResourcePopup(self, self.filter_button)
+        popup.setStyleSheet("QDialog {background:transparent; border:0;}")
+        popup.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        layout = QHBoxLayout(popup)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        choices, categories = QListWidget(), QListWidget()
+        for view in (choices, categories):
+            view.setMouseTracking(True)
+            view.setItemDelegate(WallpaperMenuDelegate(view))
+            view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            view.setStyleSheet("QListWidget { background:#1d1d1c; border:0; border-radius:0; outline:0; }")
+            layout.addWidget(view, 0, Qt.AlignmentFlag.AlignTop)
+        categories.setProperty("categories", True)
+        categories.addItems(["全部", "稀有度", "角色灵感"])
+        categories.setFixedSize(self.filter_button.width(), 120)
+        choices.hide()
+        layout.setSizeConstraint(QHBoxLayout.SizeConstraint.SetFixedSize)
+        origin = self.filter_button.mapToGlobal(self.filter_button.rect().bottomLeft())
+        popup.move(origin)
+        categories.setProperty("activeRow", self.filter_row)
+
+        def apply_filters():
+            count = len(self.person_filters)
+            self.filter_button.setItemText(0, "筛选人物" + (f"·{count}" if count else ""))
+            self.render()
+
+        def expand(item):
+            row = categories.row(item)
+            self.filter_row = row
+            if not row:
+                self.person_filters.clear()
+                categories.setProperty("activeRow", 0)
+                categories.viewport().update()
+                choices.hide()
+                layout.activate()
+                popup.move(origin)
+                apply_filters()
+                return
+            categories.setProperty("activeRow", row)
+            categories.viewport().update()
+            field = "stars" if row == 1 else "attribute"
+            choices.clear()
+            choices.addItem("全部")
+            active = 0
+            for value, label in options[field]:
+                choices.addItem(label)
+                option = choices.item(choices.count() - 1)
+                option.setData(Qt.ItemDataRole.UserRole, value)
+                if field == "attribute":
+                    icon = Path(__file__).parent / "assets" / "afflatus" / (value.lower() + ".png")
+                    option.setIcon(QIcon(str(icon)))
+                if value == self.person_filters.get(field):
+                    active = choices.count() - 1
+            choices.setProperty("activeRow", active)
+            choices.setFixedSize(112, choices.count() * 40)
+            choices.show()
+            layout.activate()
+            popup.move(origin.x() - choices.width(), origin.y())
+
+        def select(item):
+            field = "stars" if self.filter_row == 1 else "attribute"
+            value = item.data(Qt.ItemDataRole.UserRole)
+            if value:
+                self.person_filters[field] = value
+            else:
+                self.person_filters.pop(field, None)
+            choices.setProperty("activeRow", choices.row(item))
+            choices.viewport().update()
+            apply_filters()
+
+        options = {
+            "stars": [(str(n), f"{n} 星") for n in range(6, 1, -1)],
+            "attribute": [("Mineral", "岩"), ("Star", "星"), ("Plant", "木"),
+                          ("Beast", "兽"), ("Spirit", "灵"), ("Intellect", "智")],
+        }
+        categories.itemClicked.connect(expand)
+        choices.itemClicked.connect(select)
+        if self.filter_row:
+            expand(categories.item(self.filter_row))
+        popup.exec()
+        popup.deleteLater()
+
     def change_group(self, *_):
+        if self.people:
+            online = bool(self.group.currentData())
+            self.online.setText("返回本地" if online else "浏览 UTTU")
+            self.management_drawer.hide()
+            self.management.setVisible(not online)
+            self.filter_button.setVisible(online)
         self.render()
 
     def render(self):
@@ -757,7 +869,10 @@ class ResourceLibrary(PanelDialog):
 
         group = self.group.currentData() if self.people else (self.folder or "all" if self.catalog else None)
         if group and self.people:
-            items = self.catalog
+            stars = self.person_filters.get("stars")
+            attribute = self.person_filters.get("attribute")
+            items = [card for card, rarity, attributes in self.catalog
+                     if (not stars or stars == rarity) and (not attribute or attribute in attributes)]
         elif group == "all":
             items = [item for entries in self.catalog.values() for item in entries]
             versions = {id(item): version for version, entries in self.catalog.items() for item in entries}
@@ -1249,7 +1364,10 @@ class ResourceLibrary(PanelDialog):
                 self.desk.save_scene()
             else:
                 self.desk.use_character(slug)
-            self.render()
+            self.update_visibility_button()
+            # The online catalog already contains this card. Keep the live scroll position.
+            if not self.group.currentData():
+                self.render()
             pack = record["bundle"]
             notes = [f"已保存 {len(record['variants'])} 套造型及 {pack['voices']} 条英文语音"]
             if pack["failed"]:

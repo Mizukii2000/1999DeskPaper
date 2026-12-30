@@ -313,7 +313,7 @@ class DragSpinBox(QSpinBox):
         self.lineEdit().installEventFilter(self)
 
     def eventFilter(self, watched, event):
-        if watched is self.lineEdit():
+        if watched is self.lineEdit() and self.isEnabled() and not self.isReadOnly():
             kind = event.type()
             if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 self.drag_origin = (event.globalPosition().x(), self.value())
@@ -1608,6 +1608,7 @@ class Desk(QWidget):
             "bottomInset": bottom_inset,
             "characterHidden": bool(self.state.get("character_hidden")),
             "personMode": self.person_mode,
+            "bubbleLayout": self.bubble_layout(),
         }
         people = self.placed_people()
         primary = next(iter(people), None)
@@ -1786,10 +1787,12 @@ class Desk(QWidget):
             sound = None
             if line:
                 path, transcript, _ = line
+                transcript, english = voice.caption_pair(slug, path, transcript, CHARACTERS)
                 self.last_voices[stem] = path.name
                 sound = {
                     "url": QUrl.fromLocalFile(str(path)).toString(),
                     "text": transcript,
+                    "english": english,
                     "mood": None if instrumental else voice.voice_mood(slug, transcript, CHARACTERS),
                     "instrumental": instrumental,
                     "violinOffset": violin_offset,
@@ -1880,6 +1883,90 @@ class Desk(QWidget):
                             diagnostics.failed("造型贴图顺序修复失败", error)
                     return QUrl.fromLocalFile(str(path)).toString()
         return None
+
+    @staticmethod
+    def bubble_defaults(mode):
+        return {"y": 0, "scale": 100} if mode == "bottom" else {"x": 0, "y": 0, "scale": 100}
+
+    def bubble_layout(self):
+        mode = self.state.get("bubble_position", "right")
+        if mode not in ("off", "right", "lower", "bottom"):
+            mode = "right"
+        layouts = self.state.get("bubble_layouts", {})
+        saved = layouts.get(mode, {}) if isinstance(layouts, dict) else {}
+        defaults = self.bubble_defaults(mode)
+        return {"mode": mode, **{key: saved.get(key, default) if isinstance(saved, dict) else default
+                                 for key, default in defaults.items()}}
+
+    def adjust_bubble_layout(self, mode):
+        if mode not in ("right", "lower", "bottom"):
+            return
+        dialog = PanelDialog(self, "调整字幕位置与大小" if mode == "bottom" else "调整对话框位置")
+        form = QFormLayout()
+        dialog.body.addLayout(form)
+        saved = self.bubble_layout()
+        controls = {}
+        for key, label, low, high in (("x", "左右（负值向左）", -100, 100),
+                                      ("y", "上下（负值向上）", -100, 100),
+                                      ("scale", "缩放", 60, 160)):
+            spin = DragSpinBox()
+            spin.setRange(low, high)
+            spin.setSuffix("%")
+            spin.setValue(saved.get(key, 0))
+            form.addRow(label, spin)
+            if mode == "bottom" and key == "x":
+                spin.setRange(0, 0)
+                spin.setReadOnly(True)
+                spin.setEnabled(False)
+                spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+                spin.setStyleSheet("QSpinBox:disabled, QLineEdit:disabled { color: #817b75; background: #242321; border-color: #443f39; }")
+                caption = form.labelForField(spin)
+                caption.setEnabled(False)
+                caption.setStyleSheet("color: #817b75;")
+            controls[key] = spin
+
+        def values():
+            return {key: spin.value() for key, spin in controls.items() if spin.isEnabled()}
+
+        def preview(*_args, active=True):
+            layout = dict(values(), mode=mode) if active else self.bubble_layout()
+            for window in (self, self.second):
+                if not window:
+                    continue
+                args = json.dumps([layout, active, self.state.get("character", "marsha")])
+                character_view(window).page().runJavaScript(f"window.previewBubbleLayout?.(...{args})")
+
+        for spin in controls.values():
+            spin.valueChanged.connect(preview)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save |
+                                   QDialogButtonBox.StandardButton.Cancel |
+                                   QDialogButtonBox.StandardButton.RestoreDefaults)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        reset = buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults)
+        reset.setText("恢复默认")
+
+        def restore():
+            defaults = self.bubble_defaults(mode)
+            for key, spin in controls.items():
+                spin.blockSignals(True)
+                spin.setValue(defaults.get(key, 0))
+                spin.blockSignals(False)
+            preview()
+
+        reset.clicked.connect(restore)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        dialog.setMinimumWidth(340)
+        preview()
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.state.setdefault("bubble_layouts", {})[mode] = values()
+                self.save_scene()
+        finally:
+            preview(active=False)
+            dialog.deleteLater()
 
     def adjust_framing(self):
         stem = self.current_stem()

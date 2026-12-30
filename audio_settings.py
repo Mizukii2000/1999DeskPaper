@@ -899,6 +899,47 @@ class AudioSettings(PanelDialog):
             combo.currentIndexChanged.connect(
                 lambda _, k=key, c=combo: desk.set_person_rule(k, c.currentData()))
             rules_layout.addRow(label, combo)
+        bubble_row = QHBoxLayout()
+        bubble_row.setContentsMargins(0, 0, 0, 0)
+        bubble_row.setSpacing(8)
+        placement = self.bubble_placement = PanelCombo()
+        placement.setAccessibleName("对话框位置")
+        for text, value in (("不显示", "off"), ("人物右侧", "right"), ("人物下方", "lower"),
+                            ("屏幕底部", "bottom")):
+            placement.addItem(text, value)
+        selected = placement.findData(desk.state.get("bubble_position", "right"))
+        placement.setCurrentIndex(selected if selected >= 0 else 1)
+        edit_bubble = LayoutButton()
+        edit_bubble.setFixedSize(30, 30)
+        def update_bubble_button(mode):
+            edit_bubble.setAccessibleName("调整字幕位置与大小" if mode == "bottom" else "调整对话框位置")
+            edit_bubble.setEnabled(mode != "off")
+
+        edit_bubble.setCursor(Qt.CursorShape.PointingHandCursor)
+        update_bubble_button(placement.currentData())
+
+        def change_placement(_index):
+            mode = placement.currentData()
+            update_bubble_button(mode)
+            desk.display_option("bubble_position", mode)
+
+        placement.currentIndexChanged.connect(change_placement)
+        def open_bubble_editor():
+            mode = placement.currentData()
+            self.accept()
+            desk.adjust_bubble_layout(mode)
+
+        edit_bubble.clicked.connect(open_bubble_editor)
+        bubble_row.addWidget(placement, 1)
+        bubble_row.addWidget(edit_bubble)
+        rules_layout.insertRow(0, "对话框位置", bubble_row)
+        bubble_divider = QWidget()
+        bubble_divider.setFixedHeight(1)
+        bubble_divider.setStyleSheet(self.display_divider.styleSheet())
+        divider_row = QVBoxLayout()
+        divider_row.setContentsMargins(0, 9, 0, 9)
+        divider_row.addWidget(bubble_divider)
+        rules_layout.insertRow(1, divider_row)
         self.body.addWidget(self.rules_page)
         self.desk = desk
         self.screen_signature = None

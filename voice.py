@@ -1,4 +1,4 @@
-"""English profile voice resources paired with their Chinese transcripts."""
+"""Profile voice resources and matching UTTU transcripts."""
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from hashlib import sha256
@@ -60,8 +60,10 @@ class VoicePanels(HTMLParser):
             if tag == "span" and "font-regular" in classes and "title" not in self.row:
                 self.row["title"] = ""
                 self.reading_title = True
-            if attrs.get("data-zh"):
+            # The final voice row can be followed by multilingual letters and item descriptions.
+            if attrs.get("data-zh") and "text" not in self.row and "birthday-letter-text" not in classes:
                 self.row["text"] = clean_transcript(attrs["data-zh"])
+                self.row["en"] = clean_transcript(attrs.get("data-en") or "")
             if attrs.get("data-audio-path"):
                 self.row["path"] = attrs["data-audio-path"]
 
@@ -86,7 +88,7 @@ def clean_transcript(text):
     return re.sub(r"<[^>]+>", "", text).strip()
 
 
-def voice_rows(html, *, titles=False):
+def voice_rows(html, *, titles=False, english=None):
     parser = VoicePanels()
     parser.feed(html)
     parser.finish_row()
@@ -98,6 +100,8 @@ def voice_rows(html, *, titles=False):
         text = row["text"]
         if not re.search(r"[\u3400-\u9fff]", text):
             continue
+        if english is not None and row.get("en"):
+            english.setdefault(voice_filename(path), {"zh": text, "en": row["en"]})
         name = parser.tab.get(row["panel"], "")
         stem = parser.garments.get(name, "") if name != "default" else ""
         result.setdefault(path, (text, stem, row.get("title", "").strip()) if titles else (text, stem))
@@ -130,12 +134,35 @@ VOICE_TITLES = {
 }
 
 
+def voice_filename(relative):
+    return sha256(relative.encode()).hexdigest()[:24] + ".ogg"
+
+
+def caption_pair(slug, path, text, assets):
+    """Use the paired site text even for old indexes with a stale final transcript."""
+    cache = assets / "voice-category-cache" / "english" / f"{slug}.json"
+    try:
+        row = json.loads(cache.read_text(encoding="utf-8")).get(path.name)
+        if isinstance(row, dict) and isinstance(row.get("zh"), str) and isinstance(row.get("en"), str):
+            return row["zh"], row["en"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return text, ""
+
+
+def read_voice_profile(slug, cache):
+    url = f"{uttu.SITE}/profiles/{quote(slug, safe='')}/?page=info&tab=voice"
+    english = {}
+    rows = voice_rows(uttu.read(url), titles=True, english=english)
+    if rows:
+        write_voice_cache(cache / "english" / f"{slug}.json", english)
+    return rows
+
+
 def voice_categories(slug, cache):
     if not slug or not re.fullmatch(r"[\w.-]+", slug) or slug in (".", ".."):
         return {}
-    url = f"{uttu.SITE}/profiles/{quote(slug, safe='')}/?page=info&tab=voice"
-    rows = voice_rows(uttu.read(url), titles=True)
-    return save_voice_categories(slug, cache, rows)
+    return save_voice_categories(slug, cache, read_voice_profile(slug, cache))
 
 
 def save_voice_categories(slug, cache, rows):
@@ -143,20 +170,24 @@ def save_voice_categories(slug, cache, rows):
     if not rows:
         return result
     for relative, (_, stem, title) in rows.items():
-        key = sha256(relative.encode()).hexdigest()[:24] + ".ogg"
+        key = voice_filename(relative)
         path = relative.lower()
         group = ("outfit" if stem or "_vo_skin/" in path else "battle"
                  if "fightingvoc" in path or "_skill/" in path else "normal")
         result[key] = [group, VOICE_TITLES.get(title, title)]
-    cache.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=cache, delete=False, mode="w", encoding="utf-8") as stream:
+    write_voice_cache(cache / f"{slug}.json", result)
+    return result
+
+
+def write_voice_cache(target, result):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=target.parent, delete=False, mode="w", encoding="utf-8") as stream:
         temporary = Path(stream.name)
         json.dump(result, stream, ensure_ascii=False)
     try:
-        temporary.replace(cache / f"{slug}.json")
+        temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
-    return result
 
 
 
@@ -175,7 +206,7 @@ def backfill_voice_categories(assets, legacy_cache):
             for path, _, _ in load_index(voice_folder(assets, slug, language), filename)
         }
         known = cached_voice_categories(slug, legacy_cache) | cached_voice_categories(slug, cache)
-        if installed - known.keys():
+        if installed - known.keys() or (installed and not (cache / "english" / f"{slug}.json").is_file()):
             try:
                 voice_categories(slug, cache)
             except (OSError, ValueError):
@@ -220,13 +251,12 @@ def voice_pack(slug, cache, assets, *, language="en"):
             recorded = None
         if recorded and isinstance(recorded, list) and len(installed) == len(recorded):
             return installed
-        rows = voice_rows(uttu.read(f"{uttu.SITE}/profiles/{quote(slug, safe='')}/?page=info&tab=voice"),
-                          titles=True)
+        rows = read_voice_profile(slug, cache / "voice-category-cache")
         save_voice_categories(slug, cache / "voice-category-cache", rows)
 
         def fetch(item):
             relative, (text, stem, _) = item
-            name = sha256(relative.encode()).hexdigest()[:24] + ".ogg"
+            name = voice_filename(relative)
             try:
                 path = uttu.download(f"https://voice.merui.net/{language}/{quote(relative)}.ogg", folder / name)
                 with path.open("rb") as file:

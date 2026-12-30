@@ -257,6 +257,10 @@ def wallpaper(entry, version, backgrounds):
 
 
 def characters(html=None):
+    return [card for card, _, _ in character_catalog(html)]
+
+
+def character_catalog(html=None):
     if html is None:
         html = read(SITE + "/profiles/")
     # The public character page embeds the same records used by its search UI.
@@ -304,9 +308,12 @@ def characters(html=None):
             continue
         locale = record.get("LocaleName") or {}
         ident = int(record["ID"]) * 100 + 1
-        result.append((str(locale.get("zh") or name), slug,
-                       f"{ART}/headicon_small/{ident}.webp"))
-    return sorted(result)
+        card = (str(locale.get("zh") or name), slug, f"{ART}/headicon_small/{ident}.webp")
+        attributes = record.get("Afflatus") or []
+        if isinstance(attributes, str):
+            attributes = [attributes]
+        result.append((card, str(record.get("Rarity") or ""), tuple(attributes)))
+    return sorted(result, key=lambda entry: entry[0])
 
 
 # Cached character catalogs from earlier versions contain English labels.

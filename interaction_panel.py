@@ -459,7 +459,8 @@ class InteractionPanel(PanelDialog):
         self.status.setText(f"预览 · {title}")
 
     def preview_voice(self, path, text, title):
-        sound = {"url": QUrl.fromLocalFile(str(path)).toString(), "text": text,
+        text, english = voice.caption_pair(self.slug, path, text, self.assets)
+        sound = {"url": QUrl.fromLocalFile(str(path)).toString(), "text": text, "english": english,
                  "instrumental": self.slug == "voyager" and voice.voyager_instrumental(text)}
         mood = None if sound["instrumental"] else voice.voice_mood(self.slug, text, self.assets)
         disabled = self.disabled(self.expression_checks, self.old_expressions)
