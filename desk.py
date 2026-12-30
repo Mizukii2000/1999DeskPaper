@@ -218,8 +218,8 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
 def interface_styles():
     families = QFontDatabase.families()
     chinese = "Noto Serif SC" if "Noto Serif SC" in families else "SimSun"
-    serif = "PT Serif"
-    if serif not in families:
+    serif = "PT Serif" if "PT Serif" in families else "Georgia"
+    if serif == "Georgia" and (ASSETS / "fonts" / "PTSerif-Regular.ttf").is_file():
         font_id = QFontDatabase.addApplicationFont(str(ASSETS / "fonts" / "PTSerif-Regular.ttf"))
         available = QFontDatabase.applicationFontFamilies(font_id) if font_id >= 0 else []
         serif = available[0] if available else "Georgia"
@@ -431,8 +431,12 @@ def attach_to_desktop(widget, geometry, host=None):
     user.SetWindowLongW(hwnd, -16, W.LONG((style & ~0x80000000) | 0x40000000))
     C.set_last_error(0)
     user.SetParent(hwnd, host)
-    if C.get_last_error():
+    error = C.get_last_error()
+    user.GetParent.argtypes = (W.HWND,)
+    user.GetParent.restype = W.HWND
+    if error or user.GetParent(hwnd) != host:
         user.SetWindowLongW(hwnd, -16, style)
+        diagnostics.event("桌面宿主连接异常", f"SetParent WinError {error} | 目标父窗口匹配 {user.GetParent(hwnd) == host}")
         return False
     widget.setGeometry(geometry)
     return True
@@ -1017,9 +1021,20 @@ class Desk(QWidget):
         self.system_timer.start(15000)
         if self.attached:
             self.desktop_id = current_virtual_desktop()
+            self.host_clock = QElapsedTimer()
+            self.host_clock.start()
+            self.host_check_running = False
+            self.pending_desktop_switch = False
+            self.host_candidate = None
+            self.host_stable_after = 0
             self.host_timer = QTimer(self)
             self.host_timer.timeout.connect(self.check_desktop_host)
             self.host_timer.start(1000)
+            self.ui_heartbeat = QElapsedTimer()
+            self.ui_heartbeat.start()
+            self.ui_timer = QTimer(self)
+            self.ui_timer.timeout.connect(self.measure_ui_delay)
+            self.ui_timer.start(100)
         app = QApplication.instance()
         self.recovery_generation = 0
         self.resume_timer = QTimer(self)
@@ -1139,37 +1154,88 @@ class Desk(QWidget):
         self.toggle.setAccessibleName("收起设置" if expanding else "展开设置")
         self.position_menu()
 
-    def check_desktop_host(self):
+    def measure_ui_delay(self):
+        interval = self.ui_heartbeat.restart()
+        if interval >= 240:
+            diagnostics.event("主线程定时器延迟", f"{interval - 100} ms")
+
+    def check_desktop_host(self, *, manual=False):
+        if self.host_check_running:
+            return
+        self.host_check_running = True
+        started = self.host_clock.elapsed()
+        try:
+            self.inspect_desktop_host(started, manual)
+        finally:
+            elapsed = self.host_clock.elapsed() - started
+            if elapsed >= 100:
+                diagnostics.event("桌面挂载检查耗时", f"{elapsed} ms")
+            self.host_check_running = False
+
+    def inspect_desktop_host(self, now, manual):
         desktop_id = current_virtual_desktop()
         switched = desktop_id is not None and desktop_id != self.desktop_id
+        if desktop_id is not None:
+            self.desktop_id = desktop_id
+        if switched:
+            diagnostics.event("虚拟桌面切换")
+            self.pending_desktop_switch = True
         user = C.WinDLL("user32")
         user.GetParent.argtypes = (W.HWND,)
         user.GetParent.restype = W.HWND
         user.IsWindowVisible.argtypes = (W.HWND,)
+        user.IsWindow.argtypes = (W.HWND,)
         host = desktop_host(create=False)
         if not host or not user.IsWindowVisible(host):
+            self.host_candidate = None
+            return
+        if switched or host != self.host_candidate:
+            self.host_candidate = host
+            self.host_stable_after = now + 350
+            if not manual:
+                QTimer.singleShot(400, self, self.check_desktop_host)
+                return
+        if not manual and now < self.host_stable_after:
             return
         restored = False
         for window in (self, self.second):
             if not window or not window.attached or window.desktop_screen not in QApplication.screens():
                 continue
+            label = "主屏" if window is self else "副屏"
             hwnd = int(window.winId())
-            if user.GetParent(hwnd) != host:
-                if not attach_to_desktop(window, window.desktop_screen.geometry(), host):
-                    diagnostics.event("桌面重新挂载失败", "主屏" if window is self else "副屏")
+            parent = user.GetParent(hwnd)
+            if parent != host:
+                if getattr(window, "last_host_target", None) != host or switched or manual:
+                    window.host_attempts = 0
+                    window.retry_host_at = 0
+                    window.last_host_target = host
+                if now < window.retry_host_at:
                     continue
-            elif not switched and user.IsWindowVisible(hwnd) and window.isVisible():
+                if not user.IsWindow(hwnd):
+                    # Only recreate a Qt handle after Windows confirms the old one is gone.
+                    diagnostics.event("桌面原窗口句柄失效", label)
+                    window.destroy(True, True)
+                    window.create()
+                    hwnd = int(window.winId())
+                if not user.IsWindow(hwnd) or not attach_to_desktop(window, window.desktop_screen.geometry(), host):
+                    window.host_attempts += 1
+                    delay = min(30000, 1000 * 2 ** min(5, window.host_attempts - 1))
+                    window.retry_host_at = self.host_clock.elapsed() + delay
+                    diagnostics.event("桌面重新挂载失败", f"{label} | 句柄有效 {bool(user.IsWindow(hwnd))} | 下次重试 {delay} ms")
+                    continue
+            elif not self.pending_desktop_switch and user.IsWindowVisible(hwnd) and window.isVisible():
+                window.host_attempts = 0
+                window.retry_host_at = 0
                 continue
+            window.host_attempts = 0
+            window.retry_host_at = 0
             window.show()
             position_hosted(window, window.desktop_screen, restore=True)
             window.stage.show()
             window.stage.page().setVisible(True)
             window.stage.update()
             restored = True
-        if desktop_id is not None:
-            self.desktop_id = desktop_id
-        if switched:
-            diagnostics.event("虚拟桌面切换")
+        self.pending_desktop_switch = False
         if restored:
             diagnostics.event("桌面窗口恢复")
             self.update_stage()
@@ -1187,7 +1253,7 @@ class Desk(QWidget):
         if generation != self.recovery_generation:
             return
         if self.attached:
-            self.check_desktop_host()
+            self.check_desktop_host(manual=manual)
             self.sync_screens()
         for window in (self, self.second):
             if window is None:
