@@ -702,10 +702,8 @@ class WallpaperEditor:
         selected = min(index, pages.count() - 1)
         tabs.button(selected).setChecked(True)
         pages.setCurrentIndex(selected)
-        actions = QHBoxLayout()
         reset = QPushButton("恢复默认")
-        cancel = QPushButton("取消")
-        save = QPushButton("保存")
+        actions, save = dialog.save_cancel_row(reset=reset)
 
         def select_page(screen_index):
             pages.setCurrentIndex(screen_index)
@@ -719,11 +717,7 @@ class WallpaperEditor:
         tabs.idClicked.connect(select_page)
         select_page(selected)
         reset.clicked.connect(reset_current)
-        cancel.clicked.connect(dialog.reject)
-        save.clicked.connect(dialog.accept)
         save.setEnabled(bool(edits))
-        for button in (reset, cancel, save):
-            actions.addWidget(button)
         dialog.body.addLayout(actions)
         if dialog.exec() == dialog.DialogCode.Accepted:
             for prefix, path, preview, _, original in edits.values():

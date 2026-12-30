@@ -1,12 +1,13 @@
 from pathlib import Path
+import time
 import desk_diagnostics as diagnostics
 from functools import partial
 from hashlib import sha256
 
 from PySide6.QtCore import QObject, QPointF, QRunnable, QThreadPool, QTimer, QRectF, QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QIcon, QPalette, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QColor, QIcon, QIntValidator, QPalette, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QApplication, QListWidget, QListView, QMenu, QMessageBox, QStyledItemDelegate, QPushButton, QScrollArea, QSizeGrip, QStyle, QSizePolicy, QStyleOptionViewItem, QStyleOptionToolButton, QStylePainter, QSlider, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -16,6 +17,25 @@ import voice
 
 
 VIDEO_SUFFIXES = {".mp4", ".webm", ".m4v", ".ogv"}
+
+
+def variant_icon(path):
+    source = QPixmap(str(path))
+    if source.isNull():
+        return QIcon()
+    diameter = 56
+    source = source.scaled(diameter, diameter, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                           Qt.TransformationMode.SmoothTransformation)
+    portrait = QPixmap(diameter, diameter)
+    portrait.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(portrait)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    circle = QPainterPath()
+    circle.addEllipse(0, 0, diameter, diameter)
+    painter.setClipPath(circle)
+    painter.drawPixmap((diameter - source.width()) // 2, (diameter - source.height()) // 2, source)
+    painter.end()
+    return QIcon(portrait)
 
 
 def is_video_wallpaper(path):
@@ -35,6 +55,31 @@ class ResourceGroupDelegate(QStyledItemDelegate):
         if index.row() == self.parent().parent_combo.currentIndex():
             rect = option.rect
             painter.fillRect(rect.left(), rect.bottom()-1, rect.width(), 2, QColor("#df6931"))
+
+
+# QTimer accepts a signed 32-bit interval in milliseconds.
+MAX_ROTATION_MINUTES = (2**31 - 1) // 60_000
+
+
+class RotationMinutesValidator(QIntValidator):
+    def validate(self, text, pos):
+        if text and (not text.isascii() or not text.isdecimal() or text.startswith("0")
+                     or len(text) > len(str(self.top())) or int(text) > self.top()):
+            return self.State.Invalid, text, pos
+        return super().validate(text, pos)
+
+
+class RotationMinutesEdit(QLineEdit):
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            # Finish this field without activating the dialog's default button.
+            event.accept()
+            if self.hasAcceptableInput():
+                self.clearFocus()
+            else:
+                self.selectAll()
+            return
+        super().keyPressEvent(event)
 
 
 class PanelCombo(QComboBox):
@@ -233,6 +278,20 @@ class PanelDialog(QDialog):
             grip = QSizeGrip(self)
             grip.setFixedSize(14, 14)
             outer.addWidget(grip, 0, Qt.AlignmentFlag.AlignRight)
+
+
+    def save_cancel_row(self, *, reset=None):
+        row = QHBoxLayout()
+        if reset is not None:
+            row.addWidget(reset)
+        row.addStretch()
+        save = QPushButton("保存")
+        cancel = QPushButton("取消")
+        save.clicked.connect(self.accept)
+        cancel.clicked.connect(self.reject)
+        row.addWidget(save)
+        row.addWidget(cancel)
+        return row, save
 
 
 class VideoPreviews(QObject):
@@ -476,8 +535,13 @@ class ResourceCard(QToolButton):
 class ResourceLibrary(PanelDialog):
     bundle_progress = Signal(str)
 
-    def __init__(self, desk, people=False):
-        super().__init__(desk, "人物档案" if people else "背景剪贴簿", resizable=True)
+    def __init__(self, desk, people=False, *, rotation_people=None, binding_stem=None):
+        self.rotation_people = list(rotation_people) if rotation_people is not None else None
+        self.binding_stem = binding_stem
+        self.selected_wallpaper = desk.state.get("outfit_wallpapers", {}).get(binding_stem) if binding_stem else None
+        heading = "选择人物" if rotation_people is not None else "绑定壁纸" if binding_stem else (
+            "人物档案" if people else "背景剪贴簿")
+        super().__init__(desk, heading, resizable=True)
         self.desk = desk
         self.people = people
         self.adding_companion = False
@@ -512,53 +576,77 @@ class ResourceLibrary(PanelDialog):
         controls.addWidget(self.search, 1)
         if not people:
             self.online = QPushButton("浏览 UTTU")
-            self.online.clicked.connect(self.toggle_wallpaper_source)
-            controls.addWidget(self.online)
-            from audio_settings import LayoutButton
-            add = PanelCombo()
-            add.setFixedWidth(98)
-            add.addItem("本地导入")
-            add.addItem("导入图片")
-            add.addItem("导入视频")
-            add.activated.connect(self.import_wallpaper_choice)
-            self.import_menu = add
+            self.online.clicked.connect(self.reject if binding_stem else self.toggle_wallpaper_source)
             self.video_previews = VideoPreviews(self)
-            controls.addWidget(add)
-            adjust = LayoutButton()
-            adjust.setFixedSize(34, 32)
-            adjust.setAccessibleName("调整当前壁纸布局")
-            adjust.clicked.connect(self.edit_layout)
-            controls.addWidget(adjust)
+            if binding_stem:
+                self.online.setText("取消")
+                self.confirm_binding = QPushButton("保存")
+                self.confirm_binding.clicked.connect(self.confirm_wallpaper)
+                controls.addWidget(self.confirm_binding)
+                controls.addWidget(self.online)
+            else:
+                controls.addWidget(self.online)
+                from audio_settings import LayoutButton
+                add = PanelCombo()
+                add.setFixedWidth(98)
+                add.addItem("本地导入")
+                add.addItem("导入图片")
+                add.addItem("导入视频")
+                add.activated.connect(self.import_wallpaper_choice)
+                self.import_menu = add
+                controls.addWidget(add)
+                adjust = LayoutButton()
+                adjust.setFixedSize(34, 32)
+                adjust.setAccessibleName("调整当前壁纸布局")
+                adjust.clicked.connect(self.edit_layout)
+                controls.addWidget(adjust)
         else:
-            self.online = QPushButton("浏览 UTTU")
-            self.online.clicked.connect(self.load_catalog)
-            controls.addWidget(self.online)
-            self.person_filters = {}
-            self.filter_row = 0
-            self.filter_button = WallpaperSource()
-            self.filter_button.addItem("筛选人物")
-            self.filter_button.setFixedWidth(106)
-            self.filter_button.requested.connect(self.choose_person_filter)
-            controls.addWidget(self.filter_button)
-            self.filter_button.hide()
-            self.management = WallpaperSource()
-            self.management.addItem("人物管理")
-            self.management.setFixedWidth(106)
-            self.management.requested.connect(self.toggle_management)
-            controls.addWidget(self.management)
-            for command in ("visibility", "pin", "companion"):
-                self.management.addItem("", command)
-            drawer = self.management_drawer = QListView(self)
-            drawer.parent_combo = self.management
-            drawer.setStyleSheet(self.management.styleSheet())
-            drawer.setModel(self.management.model())
-            drawer.setItemDelegate(ResourceGroupDelegate(drawer))
-            drawer.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            drawer.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            drawer.setSelectionMode(QListView.SelectionMode.NoSelection)
-            drawer.clicked.connect(self.select_management_item)
-            drawer.hide()
-            self.update_visibility_button()
+            if rotation_people is not None:
+                self.group.setEnabled(False)
+                self.select_all = QPushButton()
+                self.select_all.clicked.connect(self.toggle_all_people)
+                controls.addWidget(self.select_all)
+                self.update_select_all()
+                self.online = QPushButton("取消")
+                self.online.clicked.connect(self.reject)
+                confirm = QPushButton("保存")
+                confirm.clicked.connect(self.accept)
+                controls.addWidget(confirm)
+                controls.addWidget(self.online)
+            else:
+                self.online = QPushButton("浏览 UTTU")
+                self.online.clicked.connect(self.load_catalog)
+                controls.addWidget(self.online)
+                self.person_filters = {}
+                self.filter_row = 0
+                self.filter_button = WallpaperSource()
+                self.filter_button.addItem("筛选人物")
+                self.filter_button.setFixedWidth(106)
+                self.filter_button.requested.connect(self.choose_person_filter)
+                controls.addWidget(self.filter_button)
+                self.filter_button.hide()
+                self.management = WallpaperSource()
+                self.management.addItem("人物管理")
+                self.management.setFixedWidth(106)
+                self.management.requested.connect(self.toggle_management)
+                controls.addWidget(self.management)
+                for command in ("visibility", "pin", "companion", "rotation"):
+                    self.management.addItem("", command)
+                drawer = self.management_drawer = QListView(self)
+                drawer.parent_combo = self.management
+                drawer.setStyleSheet(self.management.styleSheet())
+                drawer.setModel(self.management.model())
+                drawer.setItemDelegate(ResourceGroupDelegate(drawer))
+                drawer.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                drawer.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                drawer.setSelectionMode(QListView.SelectionMode.NoSelection)
+                drawer.clicked.connect(self.select_management_item)
+                drawer.hide()
+                self.update_visibility_button()
+        if people:
+            controls.setSpacing(10)
+            for index in range(controls.count()):
+                controls.itemAt(index).widget().setFixedHeight(37)
         layout.addLayout(controls)
         self.status = QLabel()
         self.status.setObjectName("panelStatus")
@@ -600,11 +688,19 @@ class ResourceLibrary(PanelDialog):
         self.status.setText(message)
         source = self.online if self.people else self.group
         source.setEnabled(False)
-        self.online.setEnabled(False)
+        if self.binding_stem:
+            self.confirm_binding.setEnabled(False)
+        else:
+            self.online.setEnabled(False)
 
         task = ("人物" if self.people else "壁纸") + " · " + message.split("「")[0].rstrip("…")[:18]
         diagnostics.event("资源任务开始", task)
         def complete(result, error):
+            if self.binding_stem:
+                from shiboken6 import isValid
+                if not isValid(self) or not self.isVisible():
+                    return
+                self.confirm_binding.setEnabled(True)
             if error:
                 diagnostics.failed(task + "失败", error)
             else:
@@ -660,7 +756,8 @@ class ResourceLibrary(PanelDialog):
 
     def select_wallpapers(self, category=None, folder=None, *, local=None):
         self.browsing = bool(category)
-        self.online.setText("返回本地" if self.browsing else "浏览 UTTU")
+        if not self.binding_stem:
+            self.online.setText("返回本地" if self.browsing else "浏览 UTTU")
         self.local_category = local
         diagnostics.event("剪贴簿筛选", f"{category or local or '全部'} / {folder or '全部'}")
         self.folder = folder
@@ -851,7 +948,7 @@ class ResourceLibrary(PanelDialog):
         popup.deleteLater()
 
     def change_group(self, *_):
-        if self.people:
+        if self.people and self.rotation_people is None:
             online = bool(self.group.currentData())
             self.online.setText("返回本地" if online else "浏览 UTTU")
             self.management_drawer.hide()
@@ -912,12 +1009,13 @@ class ResourceLibrary(PanelDialog):
                     "QToolButton#resourceCard:hover, QToolButton#resourceCard:focus { color: #ef8850; }"
                 )
             card.setText(title)
-            card.setToolTip("右键管理人物" if self.people else "右键管理壁纸")
+            if not self.binding_stem and self.rotation_people is None:
+                card.setToolTip("右键管理人物" if self.people else "右键管理壁纸")
             card.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             card.setIconSize(QSize(108, 108) if self.people else QSize(208, 116))
             if self.people:
                 card.setFixedSize(124, 145)
-                if self.adding_companion and not group:
+                if (self.adding_companion or self.rotation_people is not None) and not group:
                     card.placement_badge = PlacementBadge(card)
             card.clicked.connect(partial(self.activate, item, item_group))
             if not self.people:
@@ -927,10 +1025,15 @@ class ResourceLibrary(PanelDialog):
                 card.setMinimumSize(160, 142)
                 card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 card.setCheckable(True)
-                card.setChecked(isinstance(key, Path) and str(key) == self.desk.state.get("wallpaper"))
-                card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-                card.customContextMenuRequested.connect(partial(self.wallpaper_menu, card, item, item_group))
-            if self.people and not group:
+                if self.binding_stem:
+                    card.binding_path = self.binding_path(item, item_group)
+                else:
+                    card.setChecked(isinstance(key, Path) and str(key) == self.desk.state.get("wallpaper"))
+                    card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                    card.customContextMenuRequested.connect(partial(self.wallpaper_menu, card, item, item_group))
+            if self.rotation_people is not None:
+                card.placement_badge.checked = key in self.rotation_people
+            elif self.people and not group:
                 card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
                 card.customContextMenuRequested.connect(partial(self.character_menu, card, title, key))
             cols = 6 if self.people else 3
@@ -958,6 +1061,8 @@ class ResourceLibrary(PanelDialog):
                     self.pending_thumbnails.append((card, thumb))
         if self.people and self.adding_companion and not group:
             self.refresh_placement_checks()
+        if self.binding_stem:
+            self.update_binding_checks()
         self.grid.activate()
         self.scroll.verticalScrollBar().setValue(0)
         self.schedule_thumbnails()
@@ -1052,6 +1157,8 @@ class ResourceLibrary(PanelDialog):
         verify.setEnabled(not self.busy)
         languages = menu.addMenu("切换语音语言")
         languages.setEnabled(not self.busy)
+        binding = menu.addAction("绑定壁纸")
+        binding.setEnabled(not self.busy)
         selected = self.desk.state.get("characters", {}).get(slug, {}).get("voice_language", "en")
         actions = {}
         for code, label in voice.VOICE_LANGUAGES.items():
@@ -1068,6 +1175,10 @@ class ResourceLibrary(PanelDialog):
             remove = menu.addAction("删除角色")
             remove.setEnabled(not self.busy)
         chosen = menu.exec(card.mapToGlobal(position))
+        if chosen == binding:
+            self.binding_target = (title, slug)
+            self.accept()
+            return
         if chosen in actions:
             self.select_voice_language(slug, actions[chosen])
             return
@@ -1228,13 +1339,9 @@ class ResourceLibrary(PanelDialog):
         row.addWidget(slider, 1)
         row.addWidget(label)
         dialog.body.addLayout(row)
-        buttons = QDialogButtonBox()
-        save = buttons.addButton("保存", QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        actions, save = dialog.save_cancel_row()
         save.setAutoDefault(False)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        dialog.body.addWidget(buttons)
+        dialog.body.addLayout(actions)
         dialog.resize(320, dialog.sizeHint().height())
         if dialog.exec():
             self.desk.state.setdefault("wallpaper_video_volumes", {})[str(path.resolve())] = slider.value()
@@ -1271,10 +1378,304 @@ class ResourceLibrary(PanelDialog):
         self.desk.save_scene()
         self.render()
 
+    def browse_people(self):
+        # Reopen the same library so the search, filters and scroll position survive.
+        while True:
+            self.binding_target = None
+            self.exec()
+            if not self.binding_target:
+                break
+            self.management_drawer.hide()
+            self.bind_outfits(*self.binding_target)
+            self.update_visibility_button()
+
+    def bind_outfits(self, title, slug):
+        from audio_settings import LayoutButton
+        dialog = PanelDialog(self.desk, "绑定壁纸 · " + title)
+        dialog.setMinimumWidth(410)
+        outfits = self.desk.character_outfits(slug)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QScrollArea.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setFixedHeight(min(6, max(1, len(outfits))) * 46)
+        panel = QWidget()
+        panel.setObjectName("l2dDrawer")
+        panel.setStyleSheet(self.desk.drawer.styleSheet() + """
+            QWidget#l2dDrawer QPushButton#variantRow { border:0; min-height:45px; }
+            QWidget#l2dDrawer QPushButton#bindingPreview {
+                background:transparent; border:0; padding:0; color:#eadfcd;
+            }
+            QWidget#l2dDrawer QPushButton#bindingPreview:disabled { color:#baaa95; }
+            QWidget#l2dDrawer QPushButton#bindingPreview:hover:enabled { color:#ef8850; }
+        """)
+        rows = QGridLayout(panel)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(0)
+        rows.setColumnStretch(0, 1)
+        rows.setAlignment(Qt.AlignmentFlag.AlignTop)
+        area.setWidget(panel)
+        dialog.body.addWidget(area)
+        message = QLabel()
+        message.setObjectName("panelStatus")
+        message.setVisible(False)
+        dialog.body.addWidget(message)
+        bindings = self.desk.state.setdefault("outfit_wallpapers", {})
+
+        def show_outfit(ident, stem, edit):
+            if not character_assets.variant_present(stem, self.desk.character_assets):
+                from shiboken6 import isValid
+                message.setText("正在准备造型…")
+                message.show()
+                panel.setEnabled(False)
+
+                def ready(_path, error):
+                    if not isValid(dialog) or not dialog.isVisible():
+                        return
+                    panel.setEnabled(True)
+                    if error or not character_assets.variant_present(stem, self.desk.character_assets):
+                        message.setText("造型加载失败，请重试或检查人物完整性。")
+                        return
+                    show_outfit(ident, stem, edit)
+
+                submit(lambda: uttu.variant_resource(stem, self.desk.character_assets), ready)
+                return
+            message.hide()
+            path = bindings.get(stem)
+            if path and not Path(path).is_file():
+                message.setText("绑定的壁纸文件已失效，请重新选择。")
+                message.show()
+                path = None
+                if not edit:
+                    return
+            previous = self.desk.outfit_preview, self.desk.binding_preview
+            self.desk.outfit_preview = (slug, ident)
+            self.desk.binding_preview = Path(path) if path else None
+            self.desk.update_stage()
+            if not edit:
+                return
+            picker = ResourceLibrary(self.desk, binding_stem=stem)
+            try:
+                accepted = picker.exec()
+                selected = picker.selected_wallpaper
+            finally:
+                self.desk.outfit_preview, self.desk.binding_preview = previous
+                picker.deleteLater()
+                self.desk.update_stage()
+            if accepted:
+                if selected:
+                    bindings[stem] = selected
+                else:
+                    bindings.pop(stem, None)
+                self.desk.save_scene()
+                refresh(stem)
+
+        def refresh(stem):
+            control = previews[stem]
+            path = bindings.get(stem)
+            control.setText("预览" if path else "未绑定")
+            control.setEnabled(bool(path))
+
+        previews = {}
+        for row, (name, ident, stem) in enumerate(outfits):
+            outfit = self.desk.outfit_button(name, stem)
+            outfit.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            preview = previews[stem] = QPushButton()
+            preview.setObjectName("bindingPreview")
+            preview.setFixedSize(66, 36)
+            preview.setAccessibleName("预览 · " + name)
+            refresh(stem)
+            adjust = LayoutButton()
+            adjust.setFixedSize(32, 32)
+            adjust.setAccessibleName("绑定壁纸 · " + name)
+            adjust.clicked.connect(lambda _=False, i=ident, s=stem: show_outfit(i, s, True))
+            preview.clicked.connect(lambda _=False, i=ident, s=stem: show_outfit(i, s, False))
+            outfit.clicked.connect(preview.click)
+            line = row * 2
+            rows.addWidget(outfit, line, 0)
+            rows.addWidget(preview, line, 1)
+            rows.addWidget(adjust, line, 2)
+            rows.setColumnMinimumWidth(2, 44)
+            if row + 1 < len(outfits):
+                divider = QWidget()
+                divider.setFixedHeight(1)
+                divider.setStyleSheet("background:#443d35; border:none;")
+                rows.addWidget(divider, line + 1, 0, 1, 3)
+        try:
+            dialog.exec()
+        finally:
+            if self.desk.outfit_preview:
+                self.desk.outfit_preview = None
+                self.desk.binding_preview = None
+                self.desk.update_stage()
+            dialog.deleteLater()
+
+    def rotation_settings(self):
+        desk = self.desk
+        config = desk.state.get("character_rotation", {})
+        installed = desk.state.get("characters", {})
+        selected = [slug for slug in config.get("people", []) if slug in installed]
+        from audio_settings import SettingSwitch
+        panel = PanelDialog(desk, "自动轮换")
+        panel.setMinimumWidth(448)
+        enabled = SettingSwitch("", panel, "开启轮换")
+        enabled.setChecked(config.get("enabled", False))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(30)
+        grid.setVerticalSpacing(12)
+        grid.setColumnStretch(1, 1)
+        panel.body.addLayout(grid)
+        choose = QPushButton()
+        choose.setStyleSheet("QPushButton { text-align:left; }")
+        mode = PanelCombo()
+        interval = PanelCombo()
+        minutes_input = RotationMinutesEdit()
+        minutes_input.setAccessibleName("自定义轮换间隔（分钟）")
+        minutes_input.setPlaceholderText("输入整数")
+        minutes_input.setValidator(RotationMinutesValidator(1, MAX_ROTATION_MINUTES, minutes_input))
+        minutes_input.setMaximumWidth(110)
+        minutes_input.setStyleSheet(
+            "QLineEdit:disabled { color:#817b75; background:#242321; border-color:#443f39; }"
+        )
+        unit = QLabel("分钟")
+        unit.setStyleSheet("QLabel:disabled { color:#817b75; }")
+        timing = QHBoxLayout()
+        timing.setSpacing(8)
+        timing.addWidget(interval, 1)
+        timing.addWidget(minutes_input)
+        timing.addWidget(unit)
+        for label, key in (("每次开机", "boot"),
+                           ("每次从睡眠恢复（含开机）", "resume"),
+                           ("每次切到全屏或最大化", "fullscreen"), ("按时间轮换", "timer")):
+            mode.addItem(label, key)
+        for minutes, title in ((1, "1 分钟"), (10, "10 分钟"), (30, "30 分钟"),
+                               (60, "1 小时"), (360, "6 小时"), (1440, "1 天")):
+            interval.addItem(title, minutes)
+        mode.setCurrentIndex(max(0, mode.findData(config.get("mode", "boot"))))
+        interval.addItem("自定义", "custom")
+        minutes = config.get("minutes", 10)
+        if type(minutes) is not int or not 1 <= minutes <= MAX_ROTATION_MINUTES:
+            minutes = 10
+        index = interval.findData(minutes)
+        if index < 0 or config.get("custom_interval"):
+            minutes_input.setText(str(minutes))
+            index = interval.findData("custom")
+        interval.setCurrentIndex(index)
+        for row, (title, control) in enumerate((("选择人物", choose), ("自动轮换方式", mode),
+                                              ("自动轮换间隔", interval))):
+            control.setAccessibleName(title)
+            grid.addWidget(QLabel(title), row, 0)
+            if control is interval:
+                grid.addLayout(timing, row, 1)
+            else:
+                grid.addWidget(control, row, 1)
+        interval.setStyleSheet(interval.styleSheet() + "QComboBox:disabled { color:#817b75; border-color:#443f39; }")
+
+        def update_controls():
+            choose.setText(f"已选择 {len(selected)} 名人物" if selected else "选择人物")
+            timed = mode.currentData() == "timer"
+            custom = interval.currentData() == "custom"
+            interval.setEnabled(timed)
+            minutes_input.setVisible(custom)
+            unit.setVisible(custom)
+            minutes_input.setEnabled(timed)
+            unit.setEnabled(timed)
+            valid = not (timed and custom) or minutes_input.hasAcceptableInput()
+            accept.setEnabled(not enabled.isChecked() or (bool(selected) and valid))
+
+        def edit_interval():
+            update_controls()
+            if interval.currentData() == "custom":
+                minutes_input.setFocus()
+                minutes_input.selectAll()
+
+        def pick():
+            picker = ResourceLibrary(desk, people=True, rotation_people=selected)
+            if picker.exec():
+                selected[:] = picker.rotation_people
+                update_controls()
+            picker.deleteLater()
+
+        actions, accept = panel.save_cancel_row()
+        actions.insertWidget(0, enabled)
+        panel.body.addLayout(actions)
+        choose.clicked.connect(pick)
+        enabled.toggled.connect(update_controls)
+        mode.currentIndexChanged.connect(update_controls)
+        interval.currentIndexChanged.connect(edit_interval)
+        minutes_input.textChanged.connect(update_controls)
+        update_controls()
+        if panel.exec():
+            custom = interval.currentData() == "custom"
+            if custom:
+                minutes = int(minutes_input.text()) if minutes_input.hasAcceptableInput() else minutes
+            else:
+                minutes = interval.currentData()
+            desk.state["character_rotation"] = {
+                "enabled": enabled.isChecked(), "people": selected,
+                "mode": mode.currentData(), "minutes": minutes, "custom_interval": custom,
+                "last_boot": time.time() - time.monotonic(),
+            }
+            desk.save_scene()
+            desk.configure_rotation()
+        panel.deleteLater()
+
+    def binding_path(self, item, group):
+        if group:
+            folder = uttu.wallpaper_folder(self.desk.backgrounds, group)
+            return str(folder / Path(item[1]).with_suffix(".webp").name)
+        return str(item[1])
+
+    def update_binding_checks(self):
+        for i in range(self.grid.count()):
+            card = self.grid.itemAt(i).widget()
+            path = card.binding_path
+            card.setChecked(path == self.selected_wallpaper)
+        self.status.setText(("已选 · " + Path(self.selected_wallpaper).stem + "，再次点击可取消绑定")
+                            if self.selected_wallpaper else "未绑定壁纸")
+
+    def confirm_wallpaper(self):
+        if self.busy:
+            return
+        if not self.selected_wallpaper or Path(self.selected_wallpaper).is_file():
+            self.accept()
+            return
+        self.status.setText("壁纸文件已失效，请重新选择。")
+
+    def preview_binding(self, path):
+        if path and not Path(path).is_file():
+            self.update_binding_checks()
+            self.status.setText("壁纸文件已失效，请重新选择。")
+            return
+        self.selected_wallpaper = str(path) if path else None
+        self.desk.binding_preview = Path(path) if path else None
+        self.desk.update_stage()
+        self.update_binding_checks()
+
     def placement_characters(self):
         people = self.desk.placed_people()
         original = next(iter(people), None)
         return original, set(people) - {original}
+
+    def update_select_all(self):
+        installed = self.desk.state.get("characters", {})
+        self.select_all.setEnabled(bool(installed))
+        complete = installed and set(self.rotation_people).issuperset(installed)
+        self.select_all.setText("取消全选" if complete else "全部选择")
+
+    def toggle_all_people(self):
+        # Include people hidden by the search and preserve the selection order.
+        installed = self.desk.state.get("characters", {})
+        selected = set(self.rotation_people)
+        if selected.issuperset(installed):
+            self.rotation_people.clear()
+        else:
+            self.rotation_people.extend(key for key in installed if key not in selected)
+        for index in range(self.grid.count()):
+            badge = self.grid.itemAt(index).widget().placement_badge
+            badge.checked = bool(self.rotation_people)
+            badge.update()
+        self.update_select_all()
 
     def refresh_placement_checks(self):
         original, placed = self.placement_characters()
@@ -1296,6 +1697,19 @@ class ResourceLibrary(PanelDialog):
         title, key, thumb = item
         if self.people:
             if self.busy:
+                return
+            if self.rotation_people is not None:
+                if key in self.rotation_people:
+                    self.rotation_people.remove(key)
+                else:
+                    self.rotation_people.append(key)
+                for i in range(self.grid.count()):
+                    card = self.grid.itemAt(i).widget()
+                    if card.key == key:
+                        card.placement_badge.checked = key in self.rotation_people
+                        card.placement_badge.update()
+                        break
+                self.update_select_all()
                 return
             placing = self.adding_companion and not group
             if placing:
@@ -1323,6 +1737,18 @@ class ResourceLibrary(PanelDialog):
                 return
 
             self.install_person(title, key, thumb, catalog=bool(group))
+        elif self.binding_stem:
+            if self.busy:
+                self.update_binding_checks()
+                return
+            path = self.binding_path(item, group)
+            if path == self.selected_wallpaper:
+                self.preview_binding(None)
+            elif group and not Path(path).is_file():
+                self.run_task(partial(uttu.wallpaper, item, group, self.desk.backgrounds),
+                              self.preview_binding, "正在下载原图…", card_key=key)
+            else:
+                self.preview_binding(path)
         elif group:
             self.run_task(partial(uttu.wallpaper, item, group, self.desk.backgrounds),
                           self.desk.apply_wallpaper, "正在下载原图…", card_key=key)
@@ -1419,6 +1845,7 @@ class ResourceLibrary(PanelDialog):
         menu.setItemText(2, "取消置顶" if state.get("character_topmost") else "置顶人物")
         menu.setItemText(3, "完成放置" if self.adding_companion else "放置人物")
         menu.model().item(3).setEnabled(bool(self.desk.current_stem()))
+        menu.setItemText(4, "自动轮换")
 
     def select_management_item(self, index):
         command = self.management.itemData(index.row())
@@ -1446,6 +1873,12 @@ class ResourceLibrary(PanelDialog):
             self.position_management()
 
     def manage_character(self, command, _checked=False):
+        if command == "rotation":
+            self.management_drawer.hide()
+            if not self.busy:
+                self.rotation_settings()
+                self.update_visibility_button()
+            return
         if command == "visibility":
             self.toggle_character_visibility()
         elif command == "pin":

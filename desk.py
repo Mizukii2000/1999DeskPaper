@@ -6,12 +6,14 @@ from pathlib import Path
 import desk_diagnostics as diagnostics
 import sys
 import winreg
+import time
+import random
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QBuffer, QIODevice, QByteArray, QElapsedTimer, QEvent, QPoint, QSize, Qt, QStandardPaths, QThread, QTimer, QUrl, Slot
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtGui import QCursor, QFontDatabase, QIcon, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QCursor, QFontDatabase, QIcon, QPainter, QPixmap
 
-from library import PanelDialog, ResourceLibrary, submit, PanelCombo, is_video_wallpaper
+from library import MAX_ROTATION_MINUTES, PanelDialog, ResourceLibrary, submit, PanelCombo, is_video_wallpaper, variant_icon
 from audio_settings import AudioFollow, AudioSettings, mouth_options, expression_options
 import uttu
 import voice
@@ -20,7 +22,7 @@ import first_run
 from PySide6.QtWebEngineCore import QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
-    QComboBox, QApplication, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QMenu,
+    QComboBox, QApplication, QDialog, QFormLayout, QHBoxLayout, QLabel, QMenu,
     QMessageBox, QProgressBar, QPushButton, QScrollArea, QSpinBox, QStyle,
     QSystemTrayIcon, QVBoxLayout, QWidget,
 )
@@ -282,25 +284,6 @@ def menu_button(icon, label, *, icon_path=None):
     button.setIconSize(QSize(icon_size, icon_size))
     button.setAccessibleName(label)
     return button
-
-
-def variant_icon(path):
-    source = QPixmap(str(path))
-    if source.isNull():
-        return QIcon()
-    diameter = 56
-    source = source.scaled(diameter, diameter, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                           Qt.TransformationMode.SmoothTransformation)
-    portrait = QPixmap(diameter, diameter)
-    portrait.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(portrait)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    circle = QPainterPath()
-    circle.addEllipse(0, 0, diameter, diameter)
-    painter.setClipPath(circle)
-    painter.drawPixmap((diameter - source.width()) // 2, (diameter - source.height()) // 2, source)
-    painter.end()
-    return QIcon(portrait)
 
 
 class DragSpinBox(QSpinBox):
@@ -572,13 +555,18 @@ class DesktopClicks:
         if self.shell_surface(pid.value, name.value.casefold()):
             return "shell"
         monitor = u.MonitorFromWindow(hwnd, 2)
-        if self.is_maximized(hwnd, monitor) or self.has_maximized_window(monitor):
+        # Only the foreground window can trigger a rotation. A maximized window
+        # behind it still counts for the character visibility rule below.
+        if self.is_maximized(hwnd, monitor):
+            return "fullscreen"
+        if self.has_maximized_window(monitor):
             return "maximized"
         return "window"
 
     def is_maximized(self, hwnd, monitor):
-        if self.user.IsZoomed(hwnd):
-            return True
+        return self.user.IsZoomed(hwnd) or self.covers_screen(hwnd, monitor)
+
+    def covers_screen(self, hwnd, monitor):
         # Borderless fullscreen windows need not have WS_MAXIMIZE.
         rect, info = W.RECT(), ForegroundMonitor()
         info.size = C.sizeof(info)
@@ -857,12 +845,15 @@ class Desk(QWidget):
         super().__init__()
         self.second = None
         self.foreground_kind = "desktop"
+        self.in_fullscreen = None
         self.person_mode = "show"
         self.edit_secondary = False
         self.desktop_screen = QApplication.primaryScreen()
         self.screen_area = self.desktop_screen.geometry()
         self.variant_request = None
         self.framing_preview = None
+        self.binding_preview = None
+        self.outfit_preview = None
         self.last_actions = {}
         self.last_voices = {}
         self.warmed_stems = set()
@@ -879,6 +870,9 @@ class Desk(QWidget):
         except (ValueError, OSError):
             self.state = {}
 
+        rotation = self.state.get("character_rotation")
+        if isinstance(rotation, dict) and rotation.get("mode") == "desktop":
+            rotation["mode"] = "fullscreen"
         self.enforce_placement_limit()
 
         try:
@@ -1041,6 +1035,13 @@ class Desk(QWidget):
         self.resume_timer.setSingleShot(True)
         self.resume_timer.setInterval(250)
         self.resume_timer.timeout.connect(self.recover_desktop_display)
+        self.resume_timer.timeout.connect(self.resume_rotation)
+        self.rotation_timer = QTimer(self)
+        self.rotation_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.rotation_timer.timeout.connect(self.rotate_outfit)
+        self.last_rotation = float("-inf")
+        self.rotation_pending = False
+        self.configure_rotation()
         self.resume_listener = DesktopResumeListener(self)
         app.installNativeEventFilter(self.resume_listener)
         app.aboutToQuit.connect(lambda: app.removeNativeEventFilter(self.resume_listener))
@@ -1070,6 +1071,7 @@ class Desk(QWidget):
         self.audio_follow.start()
         submit(lambda: voice.backfill_voice_categories(CHARACTERS, self.store / "voice-category-cache"),
                lambda _result, error: diagnostics.failed("语音分类同步失败", error) if error else None)
+        QTimer.singleShot(0, self, self.start_rotation)
         self.preload_voices(self.state.get('character', 'marsha'))
         self.preload_interactions()
         for slug, model in self.placed_people().items():
@@ -1537,7 +1539,11 @@ class Desk(QWidget):
             rules = {}
         foreground = self.click_input.foreground_kind()
         if foreground and foreground != "shell":
-            self.foreground_kind = foreground
+            entered_fullscreen = self.in_fullscreen is False and foreground == "fullscreen"
+            self.in_fullscreen = foreground == "fullscreen"
+            self.foreground_kind = "maximized" if self.in_fullscreen else foreground
+            if entered_fullscreen and self.rotation_mode() == "fullscreen":
+                self.rotate_outfit()
         self.person_shell_open = foreground == "shell"
         self.person_battery_saver = self.click_input.battery_saver_active()
         preview = getattr(self, "person_rule_preview", None)
@@ -1590,7 +1596,7 @@ class Desk(QWidget):
             return
         self.desktop_screen = QApplication.primaryScreen()
         fallback_background = find_default_background()
-        background = Path(self.state.get("wallpaper") or fallback_background)
+        background = self.binding_preview or Path(self.state.get("wallpaper") or fallback_background)
         if not background.is_file():
             background = fallback_background
         bottom_inset = max(
@@ -1603,7 +1609,7 @@ class Desk(QWidget):
             "wallpaperVideoVolume": self.wallpaper_video_volume(background) if is_video_wallpaper(background) else 0,
             "fallbackWallpaper": QUrl.fromLocalFile(str(fallback_background)).toString()
             if fallback_background.is_file() else "",
-            "hideWallpaper": not self.state.get("show_wallpaper", True),
+            "hideWallpaper": not self.binding_preview and not self.state.get("show_wallpaper", True),
             "wallpaperLayout": self.wallpaper_layout("", background),
             "bottomInset": bottom_inset,
             "characterHidden": bool(self.state.get("character_hidden")),
@@ -1611,6 +1617,14 @@ class Desk(QWidget):
             "bubbleLayout": self.bubble_layout(),
         }
         people = self.placed_people()
+        active = self.state.get("character")
+        if self.outfit_preview:
+            slug, ident = self.outfit_preview
+            if slug not in people and active in people:
+                people = {slug if key == active else key: value for key, value in people.items()}
+            people[slug] = ident
+            active = slug
+            scene["characterHidden"] = False
         primary = next(iter(people), None)
         stem = self.model_stem(primary, people.get(primary))
         if stem and not scene["characterHidden"]:
@@ -1632,7 +1646,7 @@ class Desk(QWidget):
                     companions.append((slug, other_stem, model))
         scene["companions"] = self.companion_layers(companions, "framing")
         scene["frontCompanion"] = next(
-            (slug for slug, _, _ in companions if slug == self.state.get("character")), None
+            (slug for slug, _, _ in companions if slug == active), None
         )
         self.wallpaper_diagnostic = {
             "selected": self.state.get("wallpaper"),
@@ -1938,13 +1952,7 @@ class Desk(QWidget):
 
         for spin in controls.values():
             spin.valueChanged.connect(preview)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save |
-                                   QDialogButtonBox.StandardButton.Cancel |
-                                   QDialogButtonBox.StandardButton.RestoreDefaults)
-        buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
-        reset = buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults)
-        reset.setText("恢复默认")
+        reset = QPushButton("恢复默认")
 
         def restore():
             defaults = self.bubble_defaults(mode)
@@ -1955,9 +1963,8 @@ class Desk(QWidget):
             preview()
 
         reset.clicked.connect(restore)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
+        actions, _ = dialog.save_cancel_row(reset=reset)
+        form.addRow(actions)
         dialog.setMinimumWidth(340)
         preview()
         try:
@@ -2015,23 +2022,15 @@ class Desk(QWidget):
 
         for control in controls.values():
             control.valueChanged.connect(preview)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel |
-            QDialogButtonBox.StandardButton.RestoreDefaults
-        )
-        buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
-        reset = buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults)
-        reset.setText("恢复默认")
+        reset = QPushButton("恢复默认")
 
         def restore():
             for key, control in controls.items():
                 control.setValue(defaults[key])
 
         reset.clicked.connect(restore)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
+        actions, _ = dialog.save_cancel_row(reset=reset)
+        form.addRow(actions)
         dialog.adjustSize()
         area = self.menu.screen().availableGeometry()
         anchor = self.drawer.mapToGlobal(QPoint(self.drawer.width(), self.drawer.height()))
@@ -2055,12 +2054,15 @@ class Desk(QWidget):
         dialog.deleteLater()
 
     def apply_wallpaper(self, path, secondary=False):
+        self.set_wallpaper_path(path, secondary)
+        self.save_scene()
+
+    def set_wallpaper_path(self, path, secondary=False):
         prefix = "second_" if secondary else ""
         self.wallpaper_layout(prefix, path)
         diagnostics.event("切换壁纸", "副屏" if secondary else "主屏")
         self.state[prefix+"wallpaper"] = str(path)
         self.state[prefix+"show_wallpaper"] = True
-        self.save_scene()
 
     @Slot(bool, float)
     def send_audio_level(self, active, level):
@@ -2157,7 +2159,7 @@ class Desk(QWidget):
         ResourceLibrary(self).exec()
 
     def choose_character(self):
-        ResourceLibrary(self, people=True).exec()
+        ResourceLibrary(self, people=True).browse_people()
 
     def placed_people(self):
         state = self.state
@@ -2254,13 +2256,102 @@ class Desk(QWidget):
             return True
         return super().eventFilter(watched, event)
 
-    def use_character(self, slug, *, show=True):
+    def character_outfits(self, character):
+        if character == "marsha":
+            variants = [(name, name, model[1]) for name, model in MODELS.items()]
+            built_in = {stem for _, _, stem in variants}
+            installed = self.state.get("characters", {}).get(character, {}).get("variants", ())
+            variants.extend((uttu.variant_title(name, stem), stem, stem)
+                            for name, stem in installed if stem not in built_in)
+        else:
+            record = self.state["characters"][character]
+            variants = [(uttu.variant_title(name, ident), ident, ident)
+                        for name, ident in record["variants"]]
+        return variants
+
+    def apply_bound_wallpaper(self):
+        stem = self.current_stem()
+        path = self.state.get("outfit_wallpapers", {}).get(stem)
+        if path and Path(path).is_file():
+            self.set_wallpaper_path(Path(path))
+
+    def rotation_mode(self):
+        config = self.state.get("character_rotation", {})
+        return config.get("mode") if config.get("enabled") and config.get("people") else None
+
+    def configure_rotation(self):
+        self.rotation_timer.stop()
+        config = self.state.get("character_rotation", {})
+        if self.rotation_mode() == "timer":
+            minutes = config.get("minutes", 10)
+            if type(minutes) is not int or not 1 <= minutes <= MAX_ROTATION_MINUTES:
+                minutes = 10
+            self.rotation_timer.start(minutes * 60_000)
+
+    def start_rotation(self):
+        config = self.state.get("character_rotation", {})
+        if self.rotation_mode() not in ("boot", "resume"):
+            return
+        # On Windows the monotonic clock measures time since system boot.
+        boot = time.time() - time.monotonic()
+        if abs(boot - config.get("last_boot", 0)) > 60:
+            config["last_boot"] = boot
+            self.rotate_outfit()
+
+    def resume_rotation(self):
+        if self.rotation_mode() == "resume":
+            self.rotate_outfit()
+
+    def rotate_outfit(self):
+        config = self.state.get("character_rotation", {})
+        if not self.rotation_mode() or time.monotonic() - self.last_rotation < 10:
+            return
+        if config.get("mode") == "fullscreen" and not self.in_fullscreen:
+            return
+        if QApplication.activeModalWidget() or self.variant_request:
+            if not self.rotation_pending:
+                self.rotation_pending = True
+                QTimer.singleShot(1000, self, self.retry_rotation)
+            return
+        current = (self.state.get("character", "marsha"), self.current_stem())
+        choices = []
+        installed = self.state.get("characters", {})
+        for slug in config["people"]:
+            if slug not in installed:
+                continue
+            for _, ident, stem in self.character_outfits(slug):
+                if (slug, stem) != current and character_assets.variant_present(stem, CHARACTERS):
+                    choices.append((slug, ident, stem))
+        if not choices:
+            return
+        history = self.state.get("rotation_history", [])
+        history = history[-5:] if isinstance(history, list) else []
+        available = [item for item in choices if item[2] not in history]
+        if available:
+            slug, ident, stem = random.choice(available)
+        else:
+            # Small pools: release only the least recently rotated eligible outfit.
+            slug, ident, stem = min(choices, key=lambda item: history.index(item[2]))
+        self.state["rotation_history"] = [s for s in history if s != stem][-4:] + [stem]
+        self.last_rotation = time.monotonic()
+        self.use_character(slug, show=not self.state.get("character_hidden"), outfit=ident)
+        diagnostics.event("人物自动轮换", f"{slug} / {self.current_stem()}")
+
+    def retry_rotation(self):
+        self.rotation_pending = False
+        self.rotate_outfit()
+
+    def use_character(self, slug, *, show=True, outfit=None):
         current = self.state.get("character", "marsha")
         people = self.placed_people()
         if slug and slug != current and slug in people:
             self.state["character_hidden"] = not show
             self.switch_edit_character(slug)
-            self.save_scene()
+            if outfit is not None:
+                self.select_model(outfit)
+            else:
+                self.apply_bound_wallpaper()
+                self.save_scene()
             return
 
         if current != slug:
@@ -2275,12 +2366,13 @@ class Desk(QWidget):
             selected = self.state["characters"][slug]["default"]
         else:
             selected = None
-        self.select_model(selected)
+        self.select_model(selected if outfit is None else outfit)
         self.preload_voices(slug)
 
     def select_model(self, name):
         self.variant_request = None
         self.state["model"] = name
+        self.apply_bound_wallpaper()
         self.save_scene()
         self.preload_interactions()
         if self.drawer.isVisible():
@@ -2335,27 +2427,14 @@ class Desk(QWidget):
             self.drawer_status.show()
             self.drawer.setFixedHeight(self.drawer_status.sizeHint().height())
             return
-        if character == "marsha":
-            variants = [(name, name, model[1]) for name, model in MODELS.items()]
-            built_in = {stem for _, _, stem in variants}
-            installed = self.state.get("characters", {}).get(character, {}).get("variants", ())
-            variants.extend((uttu.variant_title(name, stem), stem, stem)
-                            for name, stem in installed if stem not in built_in)
-        else:
-            record = self.state["characters"][character]
-            variants = [(uttu.variant_title(name, ident), ident, ident)
-                        for name, ident in record["variants"]]
+        variants = self.character_outfits(character)
         max_rows = min(6, max(1, (self.desktop_screen.availableGeometry().height() - 195)
                                // VARIANT_HEIGHT))
         visible_rows = min(max_rows, max(1, len(variants)))
         self.drawer_scroll.setFixedHeight(visible_rows * VARIANT_HEIGHT)
         for name, ident, stem in variants:
-            button = QPushButton(name)
-            button.setObjectName("variantRow")
-            button.setFixedHeight(VARIANT_HEIGHT)
-            button.setIconSize(QSize(28, 28))
+            button = self.outfit_button(name, stem)
             self.variant_rows[stem] = button
-            self.load_variant_icon(stem, button)
             button.setCheckable(True)
             button.setChecked(ident == selected)
             button.clicked.connect(
@@ -2368,6 +2447,14 @@ class Desk(QWidget):
         self.drawer.setFixedHeight(tab_height + self.drawer_scroll.height() + self.drawer_adjust.height())
         scrollbar.setValue(previous_scroll)
 
+    def outfit_button(self, name, stem):
+        button = QPushButton(name)
+        button.setObjectName("variantRow")
+        button.setFixedHeight(VARIANT_HEIGHT)
+        button.setIconSize(QSize(28, 28))
+        self.load_variant_icon(stem, button)
+        return button
+
     def load_variant_icon(self, stem, button):
         bundled = CHARACTERS / "l2d" / "l2d-thumbs" / f"{stem}.webp"
         cached = CHARACTERS / "l2d" / "l2d-thumbs" / bundled.name
@@ -2379,7 +2466,8 @@ class Desk(QWidget):
         button.setIcon(menu_icon("people"))
 
         def ready(path, error):
-            if not error and self.variant_rows.get(stem) is button:
+            from shiboken6 import isValid
+            if not error and isValid(button):
                 button.setIcon(variant_icon(path))
 
         url = f"{uttu.ART}/headicon_small/{stem}.webp"
