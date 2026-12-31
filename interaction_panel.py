@@ -16,18 +16,21 @@ from library import PanelCombo, PanelDialog, submit
 
 EXPRESSION_NAMES = {
     "biyan": "闭眼", "biyanxiao": "闭眼笑", "chaofeng": "嘲讽", "chensi": "沉思",
-    "chijing": "吃惊", "diluo": "低落", "gaoao": "高傲", "idle": "默认表情",
+    "chijing": "吃惊", "deyi": "得意", "diluo": "低落", "gaoao": "高傲",
+    "idle": "默认表情", "jingjie": "警戒", "jingya": "惊讶", "shiluo": "失落",
     "kaixin": "开心", "lengmo": "冷漠", "lianhong": "脸红", "moai": "默哀",
     "nanguo": "难过", "pingjing": "平静", "renzhen": "认真", "sashuang": "飒爽",
     "shengqi": "生气", "sisuo": "思索", "weixiao": "微笑", "xiyue": "喜悦",
     "yansu": "严肃", "yihuo": "疑惑", "zhaoji": "着急",
 }
 ACTION_NAMES = {
+    **EXPRESSION_NAMES,
+    "bizui": "闭嘴", "chayao": "叉腰", "taishou": "抬手", "waitou": "歪头", "yanjing": "眼睛",
     "baoxiong": "抱胸", "beishou": "背手", "chizi": "持尺", "chuihao": "吹号",
     "cidao": "刺刀", "diantou": "点头", "duijing": "对镜", "emo": "恶魔",
     "fangmu": "放牧", "feihua": "飞花", "fuxiong": "抚胸", "gaoju": "高举",
     "gezi": "鸽子", "hezhang": "合掌", "huabi": "画笔", "huijian": "挥剑",
-    "idle": "待机", "jingji": "荆棘", "jingjie": "警戒", "kanshou": "看手",
+    "idle": "待机", "jingji": "荆棘", "kanshou": "看手",
     "lashuan": "拉栓", "liaofa": "撩发", "limao": "礼帽", "liuxing": "流星",
     "mangmu": "盲目", "pifeng": "披风", "qidao": "祈祷", "shenshou": "伸手",
     "shifang": "释放", "shiyan": "誓言", "shizhi": "食指", "shoujia": "收架",

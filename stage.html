@@ -526,6 +526,19 @@ function hideRigMarkers(model, url) {
     const update = internal.update.bind(internal);
     const configured = internal.settings.getLipSyncParameters() || [];
     const indicesByName = Array.from(core._model.parameters.ids);
+    // Rig 314102: b_fajian holds its pose switch at 1,
+    // and the idle clip never keys it. Restore it before Cubism saves the next pose.
+    if (url.endsWith('/314102.model3.json')) {
+        const poseSwitch = indicesByName.indexOf('kaiguan_1');
+        if (poseSwitch >= 0) {
+            internal.on('afterMotionUpdate', () => {
+                const group = internal.motionManager.state.currentGroup;
+                if (!group?.endsWith('/b_fajian.motion3.json')) {
+                    core.setParameterValueByIndex(poseSwitch, core._model.parameters.defaultValues[poseSwitch]);
+                }
+            });
+        }
+    }
     const kiperina = /(?:^|\/)31170[1-5]\.model3\.json$/i.test(url);
     model.useVoiceEnvelope = kiperina;
     // These channels appear alongside MouthOpenY2 in the authored t_idle motion.

@@ -83,8 +83,9 @@ def validate(m):
     if type(m) is dict and "feature" in m:
         bundled_id(m["feature"])
         official = OFFICIAL_MANIFESTS[m["feature"]]
-        if m.get("version") == "1.1.1":
-            official = dict(official, version="1.1.1", minAppVersion="1.3.1")
+        if m.get("version") in ("1.1.1", "1.1.2"):
+            minimum = "1.5.2" if m["version"] == "1.1.2" else "1.3.1"
+            official = dict(official, version=m["version"], minAppVersion=minimum)
         require(version(official["minAppVersion"]) <= version(diag.VERSION.lstrip("v")), "请先升级主程序")
         comparable = dict(m)
         if m.get("version") == "1.0.0" and m.get("minAppVersion") == "1.2.1":
@@ -125,9 +126,9 @@ def validate(m):
     return m
 
 
-def official_files(pid):
+def official_files(pid, plugin_version):
     prefix = f"plugins/{pid}/code/"
-    return {path.removeprefix(prefix): digest for path, digest in diag.EXPECTED.items()
+    return {path.removeprefix(prefix): diag.plugin_digest(path, plugin_version) for path in diag.EXPECTED
             if path.startswith(prefix)}
 
 
@@ -147,8 +148,8 @@ def read_package(path, *, include_code=False):
         manifest = validate(parse(archive.read(item)))
         payload = {}
         if "feature" in manifest:
-            files = official_files(manifest["id"])
-            audio = WEATHER_ASSETS if manifest["version"] == "1.1.1" else {}
+            files = official_files(manifest["id"], manifest["version"])
+            audio = WEATHER_ASSETS if manifest["version"] in ("1.1.1", "1.1.2") else {}
             require(files and set(by_name) == {"manifest.json", *("code/" + name for name in files),
                                                *("weather/" + name for name in audio)},
                     "请重新下载最新版官方插件 ZIP")
@@ -251,7 +252,7 @@ class Plugins:
         code = directory / "code"
         require(not code.is_symlink() and not code.is_junction()
                 and (not code.exists() or code.is_dir()), "插件代码目录必须是普通目录")
-        files = official_files(pid)
+        files = official_files(pid, manifest["version"])
         require(files, "缺少官方插件校验信息")
         if payload is not None:
             require(set(payload) == set(files) and
@@ -623,7 +624,7 @@ class PluginPanel(QWidget):
                        f"权限：{', '.join(m['permissions'])}\n仅安装来自可信来源的插件。是否继续？")
                 if QMessageBox.question(self, title, msg) != QMessageBox.StandardButton.Yes:
                     return
-                if m.get("feature") == "local_music" and m["version"] == "1.1.1":
+                if m.get("feature") == "local_music" and m["version"] in ("1.1.1", "1.1.2"):
                     install_weather(Path(path), self.manager.root.parent)
                 record = dict(manifest=m, enabled=bool(old and old["enabled"]),
                               slot=old["slot"] if old else m["slot"])

@@ -7,7 +7,7 @@ from PySide6.QtCore import QUrl, qVersion
 from PySide6.QtGui import QGuiApplication, QImageReader
 from PySide6.QtWebEngineCore import QWebEngineSettings
 
-VERSION = "v1.5.1"
+VERSION = "v1.5.2"
 ROOT = Path(__file__).resolve().parent
 
 
@@ -24,7 +24,14 @@ def build_id():
     return digest.hexdigest()[:12]
 
 BASE = ROOT / 'assets/characters/l2d'
-EXPECTED = {'desk_plugins.py': '59eaf086f62fb3fa2cafe71b1c35b43bbca34cc40570b80943aa5b13b51d40e5', 'audio_settings.py': '455865dc13450276a837419fbf4fede31922288e2d82e07cd67411d77b68ab61', 'desk.py': '34ccf155400a44e6c1456340550456a5636120078fad0656ed54fbd4c8d5ed62', 'portrait.js': '30f2e18a5f9d7a483cd447102d5d859de56085823039e2203e48bc8092b080a1', 'stage.html': 'e32696f0c60ec05de738740387576867cbe689c59b61b3027cbb2d2ee4fc50ad', 'assets/characters/l2d/cubism/core.js': '25ae938cb4fe282ce189b357bcc97e603d1e1f7ec78bf04150d401c23cdc792f', 'assets/characters/l2d/cubism/pixi.js': '403f2f2ee8145fa17f60c5c89403056efe2680e5096ec2762036486914ed19c5', 'assets/characters/l2d/cubism/display.js': 'af1267e6d52759b245766c578d905bfa025b532d5c3cc727c370957c4409e21b', 'assets/characters/l2d/spine-player.js': 'b0aa6b7c1abbb82844ce3485c6362acc0e1b6eed815ec05825e83cb183b4cb28', 'library.py': 'b80330c333b1fc5a01197193360c9ef87f246dcc9b9da3a3367e7976a41ddafc', 'uttu.py': '1af59e809e5f69f4ac0c0cf29c98a8e3fcbf0a96cb4c4e77e1843ecd9f351b67', 'plugins/deskpaper-music/code/audio_loop.py': 'b87403abf799491bcfb0c2d0333db1a001087f3a65290e2064d9eec6900bf86d', 'plugins/deskpaper-music/code/audio_pack.py': '589412316f51a32700f33145d63eccfe9a6ce42433a436d4ea0b0cf43dca92f1', 'plugins/deskpaper-music/code/catalog.py': 'a547b3dd19023e7f7671911e9fb2ab50ad429649cb3797f6aca2d2cedd99691b', 'plugins/deskpaper-music/code/ost_catalog.json': '5b659e92e188954eb179b3f5fcfdf807bf24dbab5980253e1fcf53daaab46f5a', 'plugins/deskpaper-music/code/ost_local_mapping.json': 'dd4c2cc687784a49f58091714f36d03ee3d3a2300949c218f7cd558de5b6bad0', 'plugins/deskpaper-music/code/player.py': 'c7b5f7828358ec128bdb11bfd355ce338fe1132e1501fa4551823b12703dc562', 'plugins/deskpaper-music/code/__init__.py': 'acb43f27b08ed48f904717330c4d7b1a52906debf93234cea469a38483c90ae4'}
+EXPECTED = {'desk_plugins.py': '6804c4cfd1612532eb175163977a7b1a1ec401971a3824c729240886522be7b4', 'audio_settings.py': '455865dc13450276a837419fbf4fede31922288e2d82e07cd67411d77b68ab61', 'desk.py': '436c5eec991cc4d9e7a4aa9694f8c0287a08e538defab29778b4608717a721fe', 'portrait.js': '30f2e18a5f9d7a483cd447102d5d859de56085823039e2203e48bc8092b080a1', 'stage.html': 'b3c10180e325891bcb4b605d610c547b2029cfc942349e90a6cf71134ef06327', 'assets/characters/l2d/cubism/core.js': '25ae938cb4fe282ce189b357bcc97e603d1e1f7ec78bf04150d401c23cdc792f', 'assets/characters/l2d/cubism/pixi.js': '403f2f2ee8145fa17f60c5c89403056efe2680e5096ec2762036486914ed19c5', 'assets/characters/l2d/cubism/display.js': 'af1267e6d52759b245766c578d905bfa025b532d5c3cc727c370957c4409e21b', 'assets/characters/l2d/spine-player.js': 'b0aa6b7c1abbb82844ce3485c6362acc0e1b6eed815ec05825e83cb183b4cb28', 'library.py': 'ba9822a275f79b9cb6361278ef2af266d58fb614b64135ca04919747fb245525', 'uttu.py': '1af59e809e5f69f4ac0c0cf29c98a8e3fcbf0a96cb4c4e77e1843ecd9f351b67', 'plugins/deskpaper-music/code/audio_loop.py': 'b87403abf799491bcfb0c2d0333db1a001087f3a65290e2064d9eec6900bf86d', 'plugins/deskpaper-music/code/audio_pack.py': '589412316f51a32700f33145d63eccfe9a6ce42433a436d4ea0b0cf43dca92f1', 'plugins/deskpaper-music/code/catalog.py': 'a547b3dd19023e7f7671911e9fb2ab50ad429649cb3797f6aca2d2cedd99691b', 'plugins/deskpaper-music/code/ost_catalog.json': '5b659e92e188954eb179b3f5fcfdf807bf24dbab5980253e1fcf53daaab46f5a', 'plugins/deskpaper-music/code/ost_local_mapping.json': 'dd4c2cc687784a49f58091714f36d03ee3d3a2300949c218f7cd558de5b6bad0', 'plugins/deskpaper-music/code/player.py': '23f3fd9dc58e83b063a2422b97b76b52b2d35ffbd1d41da2a714d5fc45a8cf4c', 'plugins/deskpaper-music/code/__init__.py': 'acb43f27b08ed48f904717330c4d7b1a52906debf93234cea469a38483c90ae4'}
+
+def plugin_digest(name, version):
+    # v1.1.2 changed only player.py. Keep the previous release pinned separately.
+    if name == "plugins/deskpaper-music/code/player.py" and version in ("1.1.0", "1.1.1"):
+        return "c7b5f7828358ec128bdb11bfd355ce338fe1132e1501fa4551823b12703dc562"
+    return EXPECTED[name]
+
 
 def check_file(path, digest=None):
     try:
@@ -265,8 +272,12 @@ def collect(desk,scene,stem,sample):
             add(name+' '+str(page.settings().testAttribute(getattr(QWebEngineSettings.WebAttribute,name))))
     def files():
         for name,digest in EXPECTED.items():
-            if name.startswith("plugins/") and not (ROOT / Path(name).parents[1] / "record.json").is_file():
-                continue
+            if name.startswith("plugins/"):
+                plugin_id = Path(name).parts[1]
+                record = desk.plugins.items.get(plugin_id)
+                if not record:
+                    continue
+                digest = plugin_digest(name, record["manifest"]["version"])
             add(name+' | '+check_file(ROOT/name,digest))
     def assets():
         for k,v in getattr(desk,'wallpaper_diagnostic',{}).items():

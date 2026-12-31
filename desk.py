@@ -9,7 +9,7 @@ import winreg
 import time
 import random
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QBuffer, QIODevice, QByteArray, QElapsedTimer, QEvent, QPoint, QSize, Qt, QStandardPaths, QThread, QTimer, QUrl, Slot
+from PySide6.QtCore import QTranslator, QAbstractNativeEventFilter, QBuffer, QIODevice, QByteArray, QElapsedTimer, QEvent, QPoint, QSize, Qt, QStandardPaths, QThread, QTimer, QUrl, Slot
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QCursor, QFontDatabase, QIcon, QPainter, QPixmap
 
@@ -2371,21 +2371,24 @@ class Desk(QWidget):
                 continue
             excluded = exclusions.get(slug, ())
             for _, ident, stem in self.character_outfits(slug):
-                if stem in excluded or (slug, stem) == current:
+                if stem in excluded:
                     continue
                 if character_assets.variant_present(stem, CHARACTERS):
                     choices.append((slug, ident, stem))
+        # With six or fewer outfits, excluding the last five forces a fixed cycle.
+        # Remember the whole round instead, and start a fresh draw when it ends.
+        limit = 6 if len(choices) <= 6 else 5
+        choices = [item for item in choices if (item[0], item[2]) != current]
         if not choices:
             return
         history = self.state.get("rotation_history", [])
-        history = history[-5:] if isinstance(history, list) else []
+        history = history[-limit:] if isinstance(history, list) else []
         available = [item for item in choices if item[2] not in history]
-        if available:
-            slug, ident, stem = random.choice(available)
-        else:
-            # Small pools: release only the least recently rotated eligible outfit.
-            slug, ident, stem = min(choices, key=lambda item: history.index(item[2]))
-        self.state["rotation_history"] = [s for s in history if s != stem][-4:] + [stem]
+        if not available:
+            history = []
+            available = choices
+        slug, ident, stem = random.choice(available)
+        self.state["rotation_history"] = (history + [stem])[-limit:]
         self.last_rotation = time.monotonic()
         return slug, ident
 
@@ -2658,6 +2661,16 @@ def ensure_runtime_ready(attempts=4):
     return False
 
 
+class DialogButtonTranslator(QTranslator):
+    labels = {"Yes": "确定", "No": "取消", "OK": "确定", "Cancel": "取消",
+              "Save": "保存", "Close": "关闭", "Retry": "重试", "Open": "打开"}
+
+    def translate(self, context, source, disambiguation=None, n=-1):
+        if context in ("QPlatformTheme", "QDialogButtonBox", "QMessageBox"):
+            return self.labels.get(source.replace("&", ""))
+        return None
+
+
 if __name__ == "__main__":
     set_app_user_model_id()
     if "--native-gpu" in sys.argv:
@@ -2665,6 +2678,8 @@ if __name__ == "__main__":
         software_flags = {"--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--use-angle=swiftshader"}
         os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(flag for flag in flags if flag not in software_flags)
     app = QApplication(sys.argv)
+    dialog_buttons = DialogButtonTranslator(app)
+    app.installTranslator(dialog_buttons)
     app.setApplicationName("1999Desk")
     app.setApplicationVersion(diagnostics.VERSION)
     app.setQuitOnLastWindowClosed(False)

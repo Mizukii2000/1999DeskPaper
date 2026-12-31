@@ -431,10 +431,39 @@ class PlacementBadge(QWidget):
                 painter.drawPath(mark)
 
 
+def paint_favorite(painter, right, top, size):
+    """Dark folded corner with a diagonal metal paperclip, in logical pixels."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.translate(right - size, top)
+    painter.scale(size / 32, size / 32)
+    corner = QPainterPath()
+    corner.moveTo(0, 0)
+    corner.lineTo(32, 0)
+    corner.lineTo(32, 32)
+    corner.closeSubpath()
+    painter.fillPath(corner, QColor(24, 19, 13, 211))
+
+    clip = QPainterPath()
+    clip.moveTo(22, 18)
+    clip.lineTo(14, 10)
+    clip.cubicTo(10, 6, 16, 1, 20, 5)
+    clip.lineTo(28, 13)
+    clip.cubicTo(31, 16, 27, 20, 24, 17)
+    clip.lineTo(17, 10)
+    clip.cubicTo(15.5, 8.5, 17.5, 6.5, 19, 8)
+    clip.lineTo(24, 13)
+    for color, width in (("#241c14", 3.2), ("#d9cdb1", 1.55)):
+        painter.strokePath(clip, QPen(QColor(color), width, Qt.PenStyle.SolidLine,
+                                      Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    painter.restore()
+
+
 class ResourceCard(QToolButton):
     def __init__(self, key):
         super().__init__()
         self.key = key
+        self.favorite = False
         self.overlay_text = ""
 
     def set_overlay(self, text):
@@ -512,6 +541,8 @@ class ResourceCard(QToolButton):
                         painter.drawRoundedRect(label, 3, 3)
                         painter.setPen(QColor("#ffffff"))
                         painter.drawText(label, Qt.AlignmentFlag.AlignCenter, duration)
+                if self.favorite:
+                    paint_favorite(painter, rect.right(), rect.top(), 27)
                 painter.setClipping(False)
                 painter.setPen(QColor("#ef8850" if self.underMouse() or self.hasFocus() or self.isChecked()
                                       else "#824828"))
@@ -520,6 +551,9 @@ class ResourceCard(QToolButton):
             return
         if not self.overlay_text:
             super().paintEvent(event)
+            if self.favorite and not hasattr(self, "placement_badge"):
+                with QPainter(self) as painter:
+                    paint_favorite(painter, (self.width() + self.iconSize().width()) / 2, 6, 26)
             return
 
         option = QStyleOptionToolButton()
@@ -548,6 +582,13 @@ class ResourceCard(QToolButton):
 
 
 class RotationCharacterTabs(QTabBar):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.currentIndex() >= 0:
+            tab = self.tabRect(self.currentIndex())
+            with QPainter(self) as painter:
+                painter.fillRect(tab.left(), self.height() - 2, tab.width(), 2, QColor("#df6931"))
+
     def wheelEvent(self, event):
         delta = event.angleDelta().y() or event.angleDelta().x()
         if delta and self.count() > 1:
@@ -573,6 +614,7 @@ class ResourceLibrary(PanelDialog):
         super().__init__(desk, heading, resizable=True)
         self.desk = desk
         self.people = people
+        self.favorite_key = "favorite_characters" if people else "favorite_wallpapers"
         self.adding_companion = False
         self.generation = 0
         self.busy = False
@@ -1031,10 +1073,20 @@ class ResourceLibrary(PanelDialog):
 
         query = self.search.text().strip().casefold()
         items = [item for item in items if query in f"{item[0]} {item[1]}".casefold()]
-        for index, item in enumerate(items):
-            title, key, thumb = item
+        favorites = {key: rank for rank, key in enumerate(self.desk.state.get(self.favorite_key, ()))}
+        rows = []
+        for item in items:
             item_group = versions[id(item)] if group == "all" and not self.people else group
+            # Use the same ID for a catalog entry and its downloaded copy.
+            resource_id = item[1] if self.people else self.wallpaper_path(item, item_group)
+            rows.append((item, item_group, resource_id))
+        # Sort the view only. Unpinned entries retain their original relative order.
+        rows.sort(key=lambda row: favorites.get(row[2], len(favorites)))
+        for index, (item, item_group, resource_id) in enumerate(rows):
+            title, key, thumb = item
             card = ResourceCard(key)
+            card.resource_id = resource_id
+            card.favorite = resource_id in favorites
             card.set_overlay(self.card_overlay if key == self.downloading_key else "")
             card.setObjectName("resourceCard")
             if self.people:
@@ -1060,14 +1112,14 @@ class ResourceLibrary(PanelDialog):
                 card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 card.setCheckable(True)
                 if self.binding_stem:
-                    card.binding_path = self.binding_path(item, item_group)
+                    card.binding_path = resource_id
                 else:
                     card.setChecked(isinstance(key, Path) and str(key) == self.desk.state.get("wallpaper"))
                     card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
                     card.customContextMenuRequested.connect(partial(self.wallpaper_menu, card, item, item_group))
             if self.rotation_people is not None:
                 card.placement_badge.checked = key in self.rotation_people
-            elif self.people and not group:
+            elif self.people:
                 card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
                 card.customContextMenuRequested.connect(partial(self.character_menu, card, title, key))
             cols = 6 if self.people else 3
@@ -1181,8 +1233,36 @@ class ResourceLibrary(PanelDialog):
 
         self.run_task(verify, verified, f"正在对照网页检查「{title}」…", card_key=slug)
 
+    def favorite_action(self, menu, card):
+        label = "收藏人物" if self.people else "收藏壁纸"
+        action = menu.addAction("取消收藏" if card.favorite else label)
+        action.setEnabled(not self.busy)
+        return action
+
+    def toggle_favorite(self, card):
+        state = self.desk.state
+        previous = state.get(self.favorite_key, [])
+        if card.favorite:
+            state[self.favorite_key] = [key for key in previous if key != card.resource_id]
+        else:
+            state[self.favorite_key] = [card.resource_id, *previous]
+        try:
+            self.desk.write_scene()
+        except OSError:
+            state[self.favorite_key] = previous
+            self.status.setText("收藏保存失败，请检查配置目录的写入权限。")
+            return
+        self.render()
+
     def character_menu(self, card, title, slug, position):
         menu = QMenu(self)
+        favorite = self.favorite_action(menu, card)
+        if self.group.currentData():
+            chosen = menu.exec(card.mapToGlobal(position))
+            menu.deleteLater()
+            if chosen == favorite:
+                self.toggle_favorite(card)
+            return
         menu.setStyleSheet("""
             QMenu::item { padding: 4px 32px 4px 20px; }
             QMenu::right-arrow { right: 9px; }
@@ -1209,6 +1289,10 @@ class ResourceLibrary(PanelDialog):
             remove = menu.addAction("删除角色")
             remove.setEnabled(not self.busy)
         chosen = menu.exec(card.mapToGlobal(position))
+        menu.deleteLater()
+        if chosen == favorite:
+            self.toggle_favorite(card)
+            return
         if chosen == binding:
             self.binding_target = (title, slug)
             self.accept()
@@ -1255,6 +1339,8 @@ class ResourceLibrary(PanelDialog):
         def removed(_result):
             diagnostics.event("删除人物", slug)
             del records[slug]
+            if slug in desk.state.get(self.favorite_key, ()):
+                desk.state[self.favorite_key].remove(slug)
             desk.warmed_stems.difference_update(stems - shared)
             desk.remove_placed_person(slug)
             if desk.state.get("character") == slug:
@@ -1327,10 +1413,8 @@ class ResourceLibrary(PanelDialog):
         dual = len(QApplication.screens()) > 1
         menu.addAction("设为主屏壁纸" if dual else "设为壁纸")
         second = menu.addAction("设为副屏壁纸") if dual else None
-        path = item[1]
-        if group:
-            folder = uttu.wallpaper_folder(self.desk.backgrounds, group)
-            path = folder / Path(item[1]).with_suffix(".webp").name
+        favorite = self.favorite_action(menu, card)
+        path = Path(card.resource_id)
         volume = menu.addAction("音量设置") if not group and is_video_wallpaper(path) else None
         menu.addSeparator()
         remove = menu.addAction("删除壁纸")
@@ -1338,6 +1422,9 @@ class ResourceLibrary(PanelDialog):
         chosen = menu.exec(card.mapToGlobal(point))
         menu.deleteLater()
         if not chosen:
+            return
+        if chosen == favorite:
+            self.toggle_favorite(card)
             return
         if chosen == volume:
             self.edit_video_volume(path)
@@ -1404,6 +1491,8 @@ class ResourceLibrary(PanelDialog):
             return
         diagnostics.event("移到回收站" if managed else "移除导入记录")
         state["library"] = [x for x in entries if Path(x).resolve() != target]
+        if str(path) in state.get(self.favorite_key, ()):
+            state[self.favorite_key].remove(str(path))
         for prefix in ("", "second_"):
             key = prefix + "wallpaper"
             if state.get(key) and Path(state[key]).resolve() == target:
@@ -1553,12 +1642,11 @@ class ResourceLibrary(PanelDialog):
         tabs = RotationCharacterTabs()
         tabs.setExpanding(False)
         tabs.setDrawBase(False)
-        tabs.setUsesScrollButtons(True)
+        tabs.setUsesScrollButtons(False)
         tabs.setElideMode(Qt.TextElideMode.ElideNone)
         tabs.setStyleSheet("""
             QTabBar::tab { color:#f4ead9; background:transparent; font-size:15px;
-                padding:7px 16px; border:0; border-bottom:2px solid transparent; }
-            QTabBar::tab:selected { border-bottom:2px solid #df6931; }
+                padding:7px 16px 9px; border:0; }
             QTabBar::tab:hover { background:#302a24; }
         """)
         for slug in selected:
@@ -1567,7 +1655,15 @@ class ResourceLibrary(PanelDialog):
             if label.casefold() == slug.casefold():
                 label = {"sentinel": "玛丽安娜", "marsha": "玛尔莎"}.get(slug, label)
             tabs.addTab(label)
-        dialog.body.addWidget(tabs)
+        # Keep full names at their natural widths. The viewport follows the active tab.
+        strip = QScrollArea()
+        strip.setFrameShape(QScrollArea.Shape.NoFrame)
+        strip.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        strip.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        tabs.setFixedSize(tabs.sizeHint())
+        strip.setWidget(tabs)
+        strip.setFixedHeight(tabs.height())
+        dialog.body.addWidget(strip)
         area = QScrollArea()
         area.setFrameShape(QScrollArea.Shape.NoFrame)
         area.setWidgetResizable(True)
@@ -1577,6 +1673,12 @@ class ResourceLibrary(PanelDialog):
         actions.insertWidget(0, QLabel("勾选的造型参与轮换"))
         dialog.body.addLayout(actions)
 
+        original_preview = desk.outfit_preview
+
+        def preview(slug, ident):
+            desk.outfit_preview = (slug, ident)
+            desk.update_stage()
+
         def toggle(checked, slug, stem):
             if checked:
                 draft[slug].discard(stem)
@@ -1584,6 +1686,12 @@ class ResourceLibrary(PanelDialog):
                 draft[slug].add(stem)
 
         def show_person(index):
+            rect = tabs.tabRect(index)
+            scroll = strip.horizontalScrollBar()
+            if rect.left() < scroll.value():
+                scroll.setValue(rect.left())
+            elif rect.right() >= scroll.value() + strip.viewport().width():
+                scroll.setValue(rect.right() + 1 - strip.viewport().width())
             slug = selected[index]
             page = QWidget()
             page.setObjectName("l2dDrawer")
@@ -1597,7 +1705,7 @@ class ResourceLibrary(PanelDialog):
             rows.setSpacing(0)
             rows.setAlignment(Qt.AlignmentFlag.AlignTop)
             rows.setColumnStretch(0, 1)
-            for i, (name, _, stem) in enumerate(outfits[slug]):
+            for i, (name, ident, stem) in enumerate(outfits[slug]):
                 button = desk.outfit_button(name, stem)
                 button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 check = OutfitCheckBox()
@@ -1606,7 +1714,9 @@ class ResourceLibrary(PanelDialog):
                 check.setCursor(Qt.CursorShape.PointingHandCursor)
                 check.setChecked(stem not in draft[slug])
                 check.toggled.connect(partial(toggle, slug=slug, stem=stem))
-                button.clicked.connect(check.click)
+                button.setAutoDefault(False)
+                button.setAccessibleName("预览 · " + name)
+                button.clicked.connect(partial(preview, slug, ident))
                 rows.addWidget(button, 2 * i, 0)
                 rows.addWidget(check, 2 * i, 1, Qt.AlignmentFlag.AlignCenter)
                 if i:
@@ -1629,9 +1739,14 @@ class ResourceLibrary(PanelDialog):
 
         tabs.currentChanged.connect(show_person)
         show_person(0)
-        if dialog.exec():
-            excluded.update(draft)
-        dialog.deleteLater()
+        try:
+            if dialog.exec():
+                excluded.update(draft)
+        finally:
+            dialog.deleteLater()
+            if desk.outfit_preview != original_preview:
+                desk.outfit_preview = original_preview
+                desk.update_stage()
 
     def rotation_settings(self):
         desk = self.desk
@@ -1762,7 +1877,7 @@ class ResourceLibrary(PanelDialog):
             desk.configure_rotation()
         panel.deleteLater()
 
-    def binding_path(self, item, group):
+    def wallpaper_path(self, item, group):
         if group:
             folder = uttu.wallpaper_folder(self.desk.backgrounds, group)
             return str(folder / Path(item[1]).with_suffix(".webp").name)
@@ -1892,7 +2007,7 @@ class ResourceLibrary(PanelDialog):
             if self.busy:
                 self.update_binding_checks()
                 return
-            path = self.binding_path(item, group)
+            path = self.wallpaper_path(item, group)
             if path == self.selected_wallpaper:
                 self.preview_binding(None)
             elif group and not Path(path).is_file():
@@ -1971,13 +2086,8 @@ class ResourceLibrary(PanelDialog):
 
     def import_local(self, *, video=False):
         filters = "视频 (*.mp4 *.webm *.m4v *.ogv)" if video else "图片 (*.png *.jpg *.jpeg *.webp)"
-        picker = QFileDialog(self, "导入视频" if video else "导入图片", "", filters)
-        picker.setOption(QFileDialog.Option.DontUseNativeDialog)
-        picker.setFileMode(QFileDialog.FileMode.ExistingFile)
-        picker.setWindowIcon(self.windowIcon())
-        picker.setStyleSheet(self.desk.panel_style)
-        if picker.exec():
-            selected = picker.selectedFiles()[0]
+        selected, _ = QFileDialog.getOpenFileName(self, "导入视频" if video else "导入图片", "", filters)
+        if selected:
             if video != is_video_wallpaper(selected):
                 self.status.setText("请选择对应类型的文件。")
                 return
