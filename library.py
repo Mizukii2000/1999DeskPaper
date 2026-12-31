@@ -5,10 +5,10 @@ from functools import partial
 from hashlib import sha256
 
 from PySide6.QtCore import QObject, QPointF, QRunnable, QThreadPool, QTimer, QRectF, QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QIcon, QIntValidator, QPalette, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QColor, QIcon, QIntValidator, QPalette, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QApplication, QListWidget, QListView, QMenu, QMessageBox, QStyledItemDelegate, QPushButton, QScrollArea, QSizeGrip, QStyle, QSizePolicy, QStyleOptionViewItem, QStyleOptionToolButton, QStylePainter, QSlider, QToolButton, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QListWidget, QListView, QMenu, QMessageBox, QStyledItemDelegate, QPushButton, QScrollArea, QSizeGrip, QStyle, QSizePolicy, QStyleOptionViewItem, QStyleOptionToolButton, QStylePainter, QSlider, QTabBar, QToolButton, QVBoxLayout, QWidget,
 )
 
 import uttu
@@ -100,7 +100,6 @@ class PanelCombo(QComboBox):
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        from PySide6.QtGui import QPen
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QPen(QColor("#f4ead9"), 1.5, Qt.PenStyle.SolidLine,
@@ -242,6 +241,25 @@ class PanelTitleBar(QWidget):
         super().mousePressEvent(event)
 
 
+class PanelCloseButton(QPushButton):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("panelClose")
+        self.setFixedSize(44, 42)
+        self.setAccessibleName("关闭")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(self.palette().buttonText().color(), 1.5,
+                                Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.translate(self.width() / 2, self.height() / 2)
+            painter.drawLine(QPointF(-5, -5), QPointF(5, 5))
+            painter.drawLine(QPointF(-5, 5), QPointF(5, -5))
+
+
 class PanelDialog(QDialog):
     def __init__(self, desk, title, *, resizable=False):
         super().__init__(desk.menu)
@@ -263,10 +281,7 @@ class PanelDialog(QDialog):
         heading.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         bar_layout.addWidget(heading, 1)
         self.title_layout = bar_layout
-        close = QPushButton("×")
-        close.setObjectName("panelClose")
-        close.setFixedSize(44, 42)
-        close.setAccessibleName("关闭")
+        close = PanelCloseButton()
         close.clicked.connect(self.reject)
         bar_layout.addWidget(close)
         outer.addWidget(bar)
@@ -530,6 +545,20 @@ class ResourceCard(QToolButton):
         painter = QStylePainter(self)
         painter.drawComplexControl(QStyle.ComplexControl.CC_ToolButton, option)
         painter.end()
+
+
+class RotationCharacterTabs(QTabBar):
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if delta and self.count() > 1:
+            step = -1 if delta > 0 else 1
+            self.setCurrentIndex((self.currentIndex() + step) % self.count())
+        event.accept()
+
+
+class OutfitCheckBox(QCheckBox):
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
 
 
 class ResourceLibrary(PanelDialog):
@@ -1515,11 +1544,102 @@ class ResourceLibrary(PanelDialog):
                 self.desk.update_stage()
             dialog.deleteLater()
 
+    def edit_rotation_outfits(self, panel, selected, excluded):
+        desk = self.desk
+        dialog = PanelDialog(desk, "剔除造型")
+        dialog.setFixedWidth(panel.width())
+        draft = {slug: set(excluded.get(slug, ())) for slug in selected}
+        outfits = {slug: desk.character_outfits(slug) for slug in selected}
+        tabs = RotationCharacterTabs()
+        tabs.setExpanding(False)
+        tabs.setDrawBase(False)
+        tabs.setUsesScrollButtons(True)
+        tabs.setElideMode(Qt.TextElideMode.ElideNone)
+        tabs.setStyleSheet("""
+            QTabBar::tab { color:#f4ead9; background:transparent; font-size:15px;
+                padding:7px 16px; border:0; border-bottom:2px solid transparent; }
+            QTabBar::tab:selected { border-bottom:2px solid #df6931; }
+            QTabBar::tab:hover { background:#302a24; }
+        """)
+        for slug in selected:
+            record = desk.state["characters"][slug]
+            label = record.get("title") or slug
+            if label.casefold() == slug.casefold():
+                label = {"sentinel": "玛丽安娜", "marsha": "玛尔莎"}.get(slug, label)
+            tabs.addTab(label)
+        dialog.body.addWidget(tabs)
+        area = QScrollArea()
+        area.setFrameShape(QScrollArea.Shape.NoFrame)
+        area.setWidgetResizable(True)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        dialog.body.addWidget(area)
+        actions, _ = dialog.save_cancel_row()
+        actions.insertWidget(0, QLabel("勾选的造型参与轮换"))
+        dialog.body.addLayout(actions)
+
+        def toggle(checked, slug, stem):
+            if checked:
+                draft[slug].discard(stem)
+            else:
+                draft[slug].add(stem)
+
+        def show_person(index):
+            slug = selected[index]
+            page = QWidget()
+            page.setObjectName("l2dDrawer")
+            page.setStyleSheet(desk.drawer.styleSheet() + """
+                QWidget#l2dDrawer QPushButton#variantRow { border:0; min-height:45px; }
+                QCheckBox { background:transparent; spacing:0; padding-left:14px; }
+                QCheckBox::indicator { width:17px; height:17px; }
+            """)
+            rows = QGridLayout(page)
+            rows.setContentsMargins(0, 0, 0, 0)
+            rows.setSpacing(0)
+            rows.setAlignment(Qt.AlignmentFlag.AlignTop)
+            rows.setColumnStretch(0, 1)
+            for i, (name, _, stem) in enumerate(outfits[slug]):
+                button = desk.outfit_button(name, stem)
+                button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                check = OutfitCheckBox()
+                check.setFixedSize(button.height(), button.height())
+                check.setAccessibleName(tabs.tabText(index) + " · " + name)
+                check.setCursor(Qt.CursorShape.PointingHandCursor)
+                check.setChecked(stem not in draft[slug])
+                check.toggled.connect(partial(toggle, slug=slug, stem=stem))
+                button.clicked.connect(check.click)
+                rows.addWidget(button, 2 * i, 0)
+                rows.addWidget(check, 2 * i, 1, Qt.AlignmentFlag.AlignCenter)
+                if i:
+                    line = QWidget()
+                    line.setFixedHeight(1)
+                    line.setStyleSheet("background:#443d35; border:none;")
+                    rows.addWidget(line, 2 * i - 1, 0, 1, 2)
+            area.setWidget(page)
+            area.setFixedHeight(page.sizeHint().height())
+            dialog.layout().activate()
+            screen = dialog.screen().availableGeometry()
+            overflow = dialog.sizeHint().height() - screen.height()
+            if overflow > 0:
+                area.setFixedHeight(max(0, area.height() - overflow))
+            dialog.setFixedHeight(min(dialog.sizeHint().height(), screen.height()))
+            anchor = dialog.geometry() if dialog.isVisible() else panel.geometry()
+            y = anchor.top() if dialog.isVisible() else anchor.center().y() - dialog.height() // 2
+            dialog.move(anchor.left(), max(screen.top(), min(y, screen.bottom() - dialog.height() + 1)))
+            area.verticalScrollBar().setValue(0)
+
+        tabs.currentChanged.connect(show_person)
+        show_person(0)
+        if dialog.exec():
+            excluded.update(draft)
+        dialog.deleteLater()
+
     def rotation_settings(self):
         desk = self.desk
         config = desk.state.get("character_rotation", {})
         installed = desk.state.get("characters", {})
         selected = [slug for slug in config.get("people", []) if slug in installed]
+        excluded = {slug: set(stems) for slug, stems in config.get("excluded_outfits", {}).items()
+                    if slug in installed}
         from audio_settings import SettingSwitch
         panel = PanelDialog(desk, "自动轮换")
         panel.setMinimumWidth(448)
@@ -1531,7 +1651,9 @@ class ResourceLibrary(PanelDialog):
         grid.setColumnStretch(1, 1)
         panel.body.addLayout(grid)
         choose = QPushButton()
-        choose.setStyleSheet("QPushButton { text-align:left; }")
+        exclude = QPushButton()
+        for button in (choose, exclude):
+            button.setStyleSheet("QPushButton { text-align:left; }")
         mode = PanelCombo()
         interval = PanelCombo()
         minutes_input = RotationMinutesEdit()
@@ -1550,8 +1672,8 @@ class ResourceLibrary(PanelDialog):
         timing.addWidget(minutes_input)
         timing.addWidget(unit)
         for label, key in (("每次开机", "boot"),
-                           ("每次从睡眠恢复（含开机）", "resume"),
-                           ("每次切到全屏或最大化", "fullscreen"), ("按时间轮换", "timer")):
+                           ("每次开启显示器", "resume"),
+                           ("每次从全屏切回桌面", "fullscreen"), ("按时间轮换", "timer")):
             mode.addItem(label, key)
         for minutes, title in ((1, "1 分钟"), (10, "10 分钟"), (30, "30 分钟"),
                                (60, "1 小时"), (360, "6 小时"), (1440, "1 天")):
@@ -1566,7 +1688,8 @@ class ResourceLibrary(PanelDialog):
             minutes_input.setText(str(minutes))
             index = interval.findData("custom")
         interval.setCurrentIndex(index)
-        for row, (title, control) in enumerate((("选择人物", choose), ("自动轮换方式", mode),
+        for row, (title, control) in enumerate((("选择人物", choose), ("剔除造型", exclude),
+                                              ("自动轮换方式", mode),
                                               ("自动轮换间隔", interval))):
             control.setAccessibleName(title)
             grid.addWidget(QLabel(title), row, 0)
@@ -1578,6 +1701,9 @@ class ResourceLibrary(PanelDialog):
 
         def update_controls():
             choose.setText(f"已选择 {len(selected)} 名人物" if selected else "选择人物")
+            removed = sum(len(excluded.get(slug, ())) for slug in selected)
+            exclude.setText(f"已剔除 {removed} 套造型" if removed else "剔除造型")
+            exclude.setEnabled(bool(selected))
             timed = mode.currentData() == "timer"
             custom = interval.currentData() == "custom"
             interval.setEnabled(timed)
@@ -1586,7 +1712,11 @@ class ResourceLibrary(PanelDialog):
             minutes_input.setEnabled(timed)
             unit.setEnabled(timed)
             valid = not (timed and custom) or minutes_input.hasAcceptableInput()
-            accept.setEnabled(not enabled.isChecked() or (bool(selected) and valid))
+            has_outfit = any(stem not in excluded.get(slug, ())
+                             for slug in selected for _, _, stem in desk.character_outfits(slug))
+            if selected and not has_outfit:
+                exclude.setText("已全部剔除，请勾选造型")
+            accept.setEnabled(not enabled.isChecked() or (has_outfit and valid))
 
         def edit_interval():
             update_controls()
@@ -1604,7 +1734,13 @@ class ResourceLibrary(PanelDialog):
         actions, accept = panel.save_cancel_row()
         actions.insertWidget(0, enabled)
         panel.body.addLayout(actions)
+
+        def filter_outfits():
+            self.edit_rotation_outfits(panel, selected, excluded)
+            update_controls()
+
         choose.clicked.connect(pick)
+        exclude.clicked.connect(filter_outfits)
         enabled.toggled.connect(update_controls)
         mode.currentIndexChanged.connect(update_controls)
         interval.currentIndexChanged.connect(edit_interval)
@@ -1618,6 +1754,7 @@ class ResourceLibrary(PanelDialog):
                 minutes = interval.currentData()
             desk.state["character_rotation"] = {
                 "enabled": enabled.isChecked(), "people": selected,
+                "excluded_outfits": {slug: sorted(stems) for slug, stems in excluded.items() if stems},
                 "mode": mode.currentData(), "minutes": minutes, "custom_interval": custom,
                 "last_boot": time.time() - time.monotonic(),
             }

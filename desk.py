@@ -191,10 +191,10 @@ QPushButton#panelClose {
     border: 0;
     border-radius: 0;
     background: transparent;
-    font-family: "PT Serif";
-    font-size: 24px;
+    color: #ede5d8;
 }
-QPushButton#panelClose:hover { background: #583224; }
+QPushButton#panelClose:hover { background: #583224; color: #fff5e8; }
+QPushButton#panelClose:pressed { background: #412a1e; }
 QComboBox QAbstractItemView {
     selection-background-color: #67402c;
     border: 1px solid #675143;
@@ -821,13 +821,24 @@ class DesktopResumeListener(QAbstractNativeEventFilter):
     def __init__(self, desk):
         super().__init__()
         self.desk = desk
+        self.suspended = False
 
     def nativeEventFilter(self, event_type, message):
         if bytes(event_type) in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             event = W.MSG.from_address(int(message))
-            # Automatic resume and user-initiated resume can both arrive.
-            if event.message == 0x0218 and event.wParam in (0x0007, 0x0012):
-                self.desk.resume_timer.start()
+            # Windows broadcasts to multiple windows. Handle each suspend only once.
+            if event.message == 0x0218:  # WM_POWERBROADCAST
+                if event.wParam == 0x0004 and not self.suspended:  # PBT_APMSUSPEND
+                    self.suspended = True
+                    self.desk.resume_timer.stop()
+                    if self.desk.rotation_mode() == "resume":
+                        self.desk.rotate_outfit()
+                elif event.wParam in (0x0007, 0x0012):
+                    self.suspended = False
+                    self.desk.resume_timer.start()
+            elif event.message == 0x0016 and event.wParam and not (event.lParam & 0x80000001):
+                # WM_ENDSESSION: confirmed shutdown/restart, excluding logoff and app updates.
+                self.desk.prepare_shutdown_rotation()
         return False, 0
 
 
@@ -874,6 +885,7 @@ class Desk(QWidget):
         if isinstance(rotation, dict) and rotation.get("mode") == "desktop":
             rotation["mode"] = "fullscreen"
         self.enforce_placement_limit()
+        self.last_rotation = float("-inf")
 
         try:
             uttu.migrate_wallpapers(self.backgrounds, self.state)
@@ -887,6 +899,7 @@ class Desk(QWidget):
         if not self.state.get("wallpaper") and fallback_background.is_file():
             self.state["wallpaper"] = str(fallback_background)
 
+        self.start_rotation()
         app_icon = QIcon(str(APP_ICON))
         if app_icon.isNull() or not APP_ICON.is_file():
             app_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
@@ -1035,11 +1048,9 @@ class Desk(QWidget):
         self.resume_timer.setSingleShot(True)
         self.resume_timer.setInterval(250)
         self.resume_timer.timeout.connect(self.recover_desktop_display)
-        self.resume_timer.timeout.connect(self.resume_rotation)
         self.rotation_timer = QTimer(self)
         self.rotation_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.rotation_timer.timeout.connect(self.rotate_outfit)
-        self.last_rotation = float("-inf")
         self.rotation_pending = False
         self.configure_rotation()
         self.resume_listener = DesktopResumeListener(self)
@@ -1071,7 +1082,6 @@ class Desk(QWidget):
         self.audio_follow.start()
         submit(lambda: voice.backfill_voice_categories(CHARACTERS, self.store / "voice-category-cache"),
                lambda _result, error: diagnostics.failed("语音分类同步失败", error) if error else None)
-        QTimer.singleShot(0, self, self.start_rotation)
         self.preload_voices(self.state.get('character', 'marsha'))
         self.preload_interactions()
         for slug, model in self.placed_people().items():
@@ -1580,6 +1590,10 @@ class Desk(QWidget):
         self.save_scene()
 
     def save_scene(self):
+        self.write_scene()
+        self.update_stage()
+
+    def write_scene(self):
         temporary = self.state_file.with_suffix(".tmp")
         try:
             temporary.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
@@ -1587,7 +1601,6 @@ class Desk(QWidget):
         except OSError as error:
             diagnostics.failed("配置保存失败", error)
             raise
-        self.update_stage()
 
     @Slot()
     @Slot(bool)
@@ -2294,33 +2307,73 @@ class Desk(QWidget):
             return
         # On Windows the monotonic clock measures time since system boot.
         boot = time.time() - time.monotonic()
-        if abs(boot - config.get("last_boot", 0)) > 60:
-            config["last_boot"] = boot
-            self.rotate_outfit()
+        prepared = config.pop("boot_prepared", False)
+        if not prepared and abs(boot - config.get("last_boot", 0)) <= 60:
+            return
+        config["last_boot"] = boot
+        # If the app was closed at shutdown, select before the first stage load.
+        if not prepared:
+            self.select_boot_outfit()
+        self.write_scene()
 
-    def resume_rotation(self):
-        if self.rotation_mode() == "resume":
-            self.rotate_outfit()
+    def prepare_shutdown_rotation(self):
+        if self.rotation_mode() not in ("boot", "resume"):
+            return
+        config = self.state["character_rotation"]
+        if config.get("boot_prepared"):
+            return
+        self.select_boot_outfit()
+        config["boot_prepared"] = True
+        self.write_scene()
+
+    def select_boot_outfit(self):
+        # No WebEngine or model loading during session teardown or early startup.
+        choice = self.next_rotation()
+        if not choice:
+            return
+        slug, ident = choice
+        current = self.state.get("character", "marsha")
+        people = self.placed_people()
+        if slug != current and slug not in people:
+            people = {slug if key == current else key: model for key, model in people.items()}
+        people[slug] = ident
+        self.save_placed_people(people)
+        self.state.update(character=slug, model=ident)
+        self.apply_bound_wallpaper()
 
     def rotate_outfit(self):
         config = self.state.get("character_rotation", {})
-        if not self.rotation_mode() or time.monotonic() - self.last_rotation < 10:
+        if self.rotation_mode() not in ("timer", "fullscreen", "resume"):
             return
         if config.get("mode") == "fullscreen" and not self.in_fullscreen:
             return
-        if QApplication.activeModalWidget() or self.variant_request:
+        if config["mode"] != "resume" and (QApplication.activeModalWidget() or self.variant_request):
             if not self.rotation_pending:
                 self.rotation_pending = True
                 QTimer.singleShot(1000, self, self.retry_rotation)
             return
+        choice = self.next_rotation()
+        if choice:
+            slug, ident = choice
+            self.use_character(slug, show=not self.state.get("character_hidden"), outfit=ident)
+            diagnostics.event("人物自动轮换", f"{slug} / {self.current_stem()}")
+
+    def next_rotation(self):
+        if time.monotonic() - self.last_rotation < 10:
+            return
+        config = self.state["character_rotation"]
         current = (self.state.get("character", "marsha"), self.current_stem())
         choices = []
         installed = self.state.get("characters", {})
+        exclusions = config.get("excluded_outfits", {})
         for slug in config["people"]:
             if slug not in installed:
                 continue
+            excluded = exclusions.get(slug, ())
             for _, ident, stem in self.character_outfits(slug):
-                if (slug, stem) != current and character_assets.variant_present(stem, CHARACTERS):
+                if stem in excluded or (slug, stem) == current:
+                    continue
+                if character_assets.variant_present(stem, CHARACTERS):
                     choices.append((slug, ident, stem))
         if not choices:
             return
@@ -2334,12 +2387,12 @@ class Desk(QWidget):
             slug, ident, stem = min(choices, key=lambda item: history.index(item[2]))
         self.state["rotation_history"] = [s for s in history if s != stem][-4:] + [stem]
         self.last_rotation = time.monotonic()
-        self.use_character(slug, show=not self.state.get("character_hidden"), outfit=ident)
-        diagnostics.event("人物自动轮换", f"{slug} / {self.current_stem()}")
+        return slug, ident
 
     def retry_rotation(self):
         self.rotation_pending = False
-        self.rotate_outfit()
+        if self.rotation_mode() in ("timer", "fullscreen"):
+            self.rotate_outfit()
 
     def use_character(self, slug, *, show=True, outfit=None):
         current = self.state.get("character", "marsha")
